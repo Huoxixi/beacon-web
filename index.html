@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#101613">
+  <title>Beacon 信标 · 实景试玩</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <main id="field">
+    <video id="camera" playsinline autoplay muted aria-hidden="true"></video>
+    <canvas id="terrain" aria-hidden="true"></canvas>
+    <header><b class="wordmark"><i aria-hidden="true"></i> BEACON</b><span id="mode">实景试玩</span></header>
+    <div id="instrument" hidden><span id="compass">朝向 —</span><span id="gps">定位中</span></div>
+    <div id="beam" hidden aria-hidden="true"><span>出生点</span></div>
+    <section id="panel">
+      <p id="kicker">FIELD BEACON</p>
+      <h1 id="headline">给现实世界<br>打个标记。</h1>
+      <p id="hint" role="status">在开阔处留下一根光柱，走远后竖起手机，转身寻找你的出生点。</p>
+      <button id="action" type="button">开启实景 <span aria-hidden="true">↗</span></button>
+      <button id="replace" class="secondary" type="button" hidden>将光柱移到脚下</button>
+      <button id="stop" class="secondary" type="button" hidden>关闭相机</button>
+      <small id="footnote">开阔地实验 · 需要相机、位置与指南针权限</small>
+    </section>
+  </main>
+</body>
+</html>
