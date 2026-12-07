@@ -1,13 +1,9 @@
-import { measure, validPoint, wrap, pointAhead } from "./geo.js?v=pinned1";
-import { cameraSample, captureLandmark, createTracker, prepareLandmark } from "./landmark.js?v=align1";
-import { drawTerrain } from "./terrain.js?v=sky1";
+import {measure, validPoint, wrap, pointAhead, projectBeam} from "./geo.js?v=map1";
+import {makeMap} from "./map.js?v=map1";
+import {drawTerrain} from "./terrain.js?v=sky1";
 
-const ui = Object.fromEntries([...document.querySelectorAll("[id]")].map(node => [node.id, node]));
-const markerKey = "beacon-web/plane/v2";
-const scaleKey = "beacon-web/plane-size";
-const radians = Math.PI / 180;
-const forwardMeters = 2;
-
+const ui = Object.fromEntries([...document.querySelectorAll("[id]")].map(node=>[node.id,node]));
+const radians=Math.PI/180, markerKey="beacon-web/map/v1", scaleKey="beacon-web/plane-size";
 function read(key) {
   try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
 }
@@ -16,106 +12,162 @@ function boundedSize(value) {
 }
 const storedSize = read(scaleKey);
 let size = Number.isFinite(storedSize) ? boundedSize(storedSize) : 1;
-let marker = read(markerKey);
-if (!marker || !Number.isFinite(marker.x) || !Number.isFinite(marker.z)) {
-  const old = read("beacon-web/field-point/v1");
-  marker = validPoint(old) ? { point: old, origin: old, x: 0, z: 0, yaw: null, offset: 0, tilt: 0 } : null;
-}
-function fixedTarget(record) {
-  if (validPoint(record?.target)) return record.target;
-  if (!validPoint(record?.point)) return null;
-  if (record.offset === 0) return record.point;
-  return Number.isFinite(record.yaw) ? pointAhead(record.point, record.yaw, record.offset) : null;
-}
-let target = fixedTarget(marker);
-let template = prepareLandmark(marker?.landmark), sight = null, lastSeen = null;
-let lastSample = -Infinity, sampledTime = -1, landmarkTimer = null;
-let resumeMatchingAt = 0;
-let matcher = null, pendingPose = null, workerFailed = false;
-let mainThreadTracker = null;
-let placementMessage = "";
 
-let live = false, generation = 0, stream = null, watch = null, timer = null;
-let frame = 0, fix = null, yaw = null, absolute = false, tilt = null, sessionYaw = null;
-let gpsMessage = "", storageMessage = "";
-let width = 1, height = 1, vector = null;
-let roll = 0, displayedRoll = null;
-let lastTransform = "";
-let northOffset = null, lastCompass = null, lastOptical = null, lastReadout = -Infinity, directionDenied = false;
-let frameProbe = null, lastVideoFrame = 0, playbackTime = -1, repairPending = false, repairTried = false;
-const fingers = new Map();
-let pinch = null;
-
+const saved = read(markerKey);
+let marker = validPoint(saved?.target) && validPoint(saved?.origin) ? saved : null;
+const legacy = read("beacon-web/plane/v2");
+const legacyTarget = [legacy?.target,legacy?.point,read("beacon-web/field-point/v1")].find(validPoint);
+let stage="stand", mapView=null, mapOpen=false, centered=false;
+let draftStand=null, draftTarget=null, manualStand=null, correction=null, mapMessage="";
+let fix=null, watch=null, watchEpoch=0, tick=null, gpsMessage="", storageMessage="";
+let live=false, starting=false, generation=0, stream=null, frame=0, width=1,height=1;
+let yaw=null, tilt=null, roll=0, absolute=false, directionDenied=false;
+let northOffset=null,lastCompass=null,lastOptical=null;
+let frameProbe=null,lastVideoFrame=0,playbackTime=-1,repairPending=false,repairTried=false;
+const fingers=new Map();
+let pinch=null;
 function write(node, value) {
   if (node.textContent !== value) node.textContent = value;
 }
 function show(node, visible) {
   if (node.hidden === visible) node.hidden = !visible;
 }
-function saveMarker() {
-  try {
-    localStorage.setItem(markerKey, JSON.stringify(marker));
-    storageMessage = "";
-  } catch { storageMessage = "存储不可用，本次标记仅在当前页面有效。"; }
-}
+
 function freshPoint() {
-  return fix && Date.now() - fix.time < 30000 ? fix : null;
+  return fix && Date.now()-fix.time<30000 ? fix : null;
 }
-function horizontal(from, to) {
-  const { distance, bearing } = measure(from, to);
-  return { east: distance * Math.sin(bearing * radians), north: distance * Math.cos(bearing * radians), distance };
+function observer() {
+  if(manualStand) return manualStand;
+  const raw=freshPoint();
+  if(!raw || !correction) return raw;
+  return pointAhead(raw,correction.bearing,correction.distance);
 }
-function updateVector() {
-  vector = target && fix ? measure(fix, target) : null;
+function metres(value){return Math.round(value)+" m";}
+function coords(p){return p.lat.toFixed(5)+"°, "+p.lon.toFixed(5)+"°";}
+function locationStatus(){
+  if(manualStand) return "手动站位 · 移动后请重新确认";
+  const raw=freshPoint();
+  return raw ? (correction?"已校准 · ":"定位 ")+"±"+metres(raw.accuracy) : gpsMessage || "等待手机定位";
 }
-function trackScene() {
-  if (!live || !template || !stream || !width || !height || document.hidden) return;
-  const time = performance.now();
-  if (!ui.anchor.hidden && lastSeen && time - lastSeen.time >= 180) queuePaint();
-  const onWorker = !workerFailed && typeof Worker === "function";
-  let interval = 250;
-  if (sight) interval = onWorker ? 25 : 100;
-  else if (lastSeen && time-lastSeen.time < 450) interval = onWorker ? 65 : 150;
-  if (pendingPose || time < resumeMatchingAt || time - lastSample < interval || ui.camera.currentTime === sampledTime) return;
-  lastSample = time;
-  sampledTime = ui.camera.currentTime;
-  const frame = cameraSample(ui.camera,width,height);
-  if (!frame) return;
-  const pose = {yaw,tilt,roll,time};
-  const rotation = wrap(roll - (marker.roll ?? 0)) * radians;
-  if (!workerFailed && typeof Worker === "function") {
-    if (!matcher) {
-      try {
-        matcher = new Worker(new URL("./landmark-worker.js?v=align1",import.meta.url), {type:"module"});
-        matcher.onmessage = ({data}) => {
-          if (pendingPose) applyMatch(data,pendingPose);
-          pendingPose = null;
-        };
-        matcher.onerror = () => { resetMatcher(); workerFailed = true; };
-        matcher.postMessage({template});
-      } catch { workerFailed = true; }
-    }
-    if (matcher) {
-      pendingPose = pose;
-      matcher.postMessage({frame,rotation,time},[frame.pixels.buffer]);
-      return;
-    }
+function refreshMap() {
+  if(!mapOpen || !mapView || starting) return;
+  const here=draftStand || observer();
+  mapView.paint(here,draftTarget);
+  const distance=here && draftTarget ? measure(here,draftTarget).distance : null;
+  write(ui.mapDistance,distance===null?"":"相距约 "+metres(distance));
+  const isStand=stage==="stand", ready=stage==="ready";
+  write(ui.mapHeading,isStand?"确认我的站位":ready?"光柱已固定":"选择光柱落点");
+  write(ui.mapNext,isStand?"确认这个站位":ready?"在开阔处看光柱":"固定这个落点");
+  ui.mapNext.disabled=isStand?!here:!draftTarget;
+  show(ui.here,!isStand && !ready && !!here);
+  show(ui.editStand,!isStand);
+  show(ui.reviewTarget,!!draftTarget);
+  write(ui.mapHint,mapMessage || (isStand ?
+    (draftStand?"已点选站位":locationStatus())+(here?" · "+coords(here):"")+"。核对蓝点，偏了可点地图校准。" :
+    ready ? (storageMessage || "已保存落点 "+coords(draftTarget)+"。")+" "+locationStatus()+"。仅在开阔视野查看，点地图可改落点。" :
+    (draftTarget?"落点 "+coords(draftTarget)+"。可点别处调整。":"点地图上的目标地点，或选择脚下。")));
+}
+function watchLocation(){
+  if(watch!==null || !navigator.geolocation) {
+    if(!navigator.geolocation) gpsMessage="设备无定位，可手动选站位";
+    return;
   }
-  mainThreadTracker ??= createTracker(template);
-  applyMatch(mainThreadTracker(frame,rotation,time),pose);
+  const epoch=++watchEpoch;
+  watch=navigator.geolocation.watchPosition(position=>{
+    if(epoch!==watchEpoch) return;
+    const {latitude:lat,longitude:lon,accuracy}=position.coords;
+    const point={lat,lon,accuracy,time:position.timestamp};
+    if(!validPoint(point) || (fix && point.time<fix.time)) return;
+    fix=point;
+    gpsMessage="";
+    if(mapOpen && !centered && !draftStand && !manualStand && freshPoint()){
+      mapView.center(observer());
+      centered=true;
+    }
+    refreshMap(); queuePaint();
+  },error=>{
+    if(epoch!==watchEpoch) return;
+    if(error.code===1) fix=null;
+    gpsMessage=error.code===1?"定位未授权，可手动选站位":"定位暂不可用，可手动选站位";
+    refreshMap(); queuePaint();
+  },{enableHighAccuracy:true,maximumAge:3000,timeout:12000});
 }
-function resetMatcher() {
-  if (matcher) {
-    matcher.onmessage = matcher.onerror = null;
-    matcher.terminate();
-  }
-  matcher = pendingPose = mainThreadTracker = null;
+function endLocation(){
+  watchEpoch++;
+  if(watch!==null) navigator.geolocation?.clearWatch(watch);
+  watch=null;
 }
-function applyMatch(hit,pose) {
-  sight = hit ? { ...hit, ...pose } : null;
-  if (sight) lastSeen = sight;
-  queuePaint();
+function selectOnMap(p){
+  if(starting) return;
+  centered=true;
+  mapMessage="";
+  if(stage==="stand") draftStand=p;
+  else {stage="target";draftTarget=p;}
+  refreshMap();
 }
+function openMap(fromCamera=false){
+  if(live) stopCamera();
+  mapOpen=true;
+  stage=fromCamera && marker?"ready":"stand";
+  draftStand=null;
+  draftTarget=marker?.target || legacyTarget || null;
+  mapMessage="";
+  show(ui.mapSheet,true);
+  document.body.classList.add("map-sheet-open");
+  if(!mapView) mapView=makeMap(ui.map,selectOnMap,failed=>show(ui.tileMessage,failed));
+  const here=observer();
+  centered=!!here;
+  mapView.open(here || draftTarget,ui.streetsEnabled.checked);
+  watchLocation();
+  if(!tick) tick=setInterval(()=>{refreshMap();checkPreview();queuePaint();},1000);
+  refreshMap();
+}
+function hideMap(){
+  mapOpen=false;
+  show(ui.mapSheet,false);
+  document.body.classList.remove("map-sheet-open");
+}
+function clearSession(){
+  hideMap(); stopCamera(); endLocation();
+  clearInterval(tick);tick=null;
+  fix=correction=manualStand=null;
+  gpsMessage=mapMessage="";
+  intro();
+}
+function nextMap(){
+  mapMessage="";
+  if(stage==="stand"){
+    if(!draftStand && !observer()) return;
+    if(draftStand){
+      const raw=freshPoint();
+      correction=raw ? measure(raw,draftStand) : null;
+      manualStand=raw ? null : draftStand;
+    }
+    draftStand=null;
+    stage=marker && draftTarget===marker.target?"ready":"target";
+    if(!marker && legacyTarget && draftTarget===legacyTarget) mapMessage="旧版估计点已标出，请核对或点选实际落点。";
+  } else if(stage==="target"){
+    const here=observer();
+    if(!here){ stage="stand"; mapMessage="站位已过期，请重新定位或点图确认。";refreshMap();return; }
+    if(!draftTarget) return;
+    marker={origin:marker?.origin || {lat:here.lat,lon:here.lon,accuracy:here.accuracy},target:{...draftTarget},source:"map"};
+    try{ localStorage.setItem(markerKey,JSON.stringify(marker)); storageMessage=""; }
+    catch{ storageMessage="本次落点仅在当前页面有效。"; }
+    draftTarget=marker.target;
+    stage="ready";
+  } else { void start(); return; }
+  refreshMap();
+}
+ui.mapNext.addEventListener("click",nextMap);
+ui.closeMap.addEventListener("click",clearSession);
+ui.here.addEventListener("click",()=>{const p=observer();if(p)selectOnMap({lat:p.lat,lon:p.lon,accuracy:p.accuracy});});
+ui.locateMe.addEventListener("click",()=>{
+  endLocation(); correction=manualStand=draftStand=null; centered=false;stage="stand";mapMessage="";
+  if(freshPoint()){mapView.center(fix);centered=true;}
+  watchLocation();refreshMap();
+});
+ui.editStand.addEventListener("click",()=>{stage="stand";mapMessage="";draftStand=null;if(observer())mapView.center(observer());refreshMap();});
+ui.reviewTarget.addEventListener("click",()=>{if(draftTarget){mapView.center(draftTarget);centered=true;}});
 function queuePaint() {
   if (live && !frame) frame = requestAnimationFrame(() => { frame = 0; paint(); });
 }
@@ -129,93 +181,33 @@ function updateSize(value) {
 function storeSize() {
   try { localStorage.setItem(scaleKey, JSON.stringify(size)); } catch { /* Session size still applies. */ }
 }
+
 function paint() {
-  if (!live) return;
-  const point = freshPoint();
-  const hasPose = yaw !== null;
-  const now = performance.now();
-  if (now - lastReadout >= 250) {
-    write(ui.gps, point ? "定位 ±" + Math.ceil(point.accuracy) + " m" : gpsMessage || "等待定位");
-    write(ui.compass, hasPose ? (absolute ? "朝向 " : "相对朝向 ") + Math.round(yaw) % 360 + "°" : "等待朝向");
-    lastReadout = now;
+  if(!live || !marker) return;
+  const here=observer();
+  write(ui.gps,locationStatus());
+  write(ui.compass,absolute&&yaw!==null?"朝向 "+Math.round(yaw)%360+"°":"等待指南针");
+  show(ui.enableHeading,!absolute);
+  const vector=here ? measure(here,marker.target) : null;
+  let beam=null, hint;
+  if(!vector) hint="站位已过期，请打开地图重新确认。";
+  else if(!absolute || yaw===null) hint=directionDenied?"请允许动作与方向访问，再点「启用方向」。":"等待绝对朝向，可点「启用方向」。";
+  else if(vector.distance<=Math.max(.1,here.accuracy+marker.target.accuracy)) hint="目标在站位误差范围内，方向暂不可靠。可打开地图校准站位。";
+  else{
+    beam=projectBeam(vector,yaw,(tilt??90)-90,roll,width,height);
+    const turn=wrap(vector.bearing-yaw);
+    hint="约 "+metres(vector.distance)+" · "+(beam?"地图估计方位，双指调柱宽。":Math.abs(turn)<8?"调整俯仰，寻找光柱。":turn>0?"向右转找光柱 →":"← 向左转找光柱");
   }
-  show(ui.action, !marker);
-  show(ui.replace, !!marker);
-  if (ui.action.disabled === hasPose) ui.action.disabled = !hasPose;
-  if (ui.replace.disabled === hasPose) ui.replace.disabled = !hasPose;
-  show(ui.enableHeading, !hasPose);
-  let hint = "把准星对准固定的地面纹理或墙角，点一下放置。";
-  let visible = false, dx = 0, dy = 0;
-  const tanX = Math.tan(33 * radians), tanY = Math.tan(40 * radians);
-  if (marker) {
-    const geographical = !!(point && vector && absolute);
-    const distant = geographical && vector.distance > 2 * (target.accuracy + point.accuracy);
-    const rememberedYaw = absolute && Number.isFinite(marker.yaw) ? marker.yaw : sessionYaw;
-    const baseBearing = geographical ? vector.bearing : rememberedYaw;
-    let turn = hasPose && Number.isFinite(baseBearing) ? wrap(baseBearing - yaw) : null;
-    let pitch = Number.isFinite(marker.tilt) && Number.isFinite(tilt) ? marker.tilt - tilt : 0;
-    let confirmed = false;
-    // In the near field, use the original scene rather than treating a noisy GPS
-    // fix as the user's exact camera position.
-    const forward = !hasPose || !Number.isFinite(rememberedYaw) || distant ||
-      Math.abs(wrap(rememberedYaw-yaw)) < 95 || (geographical && vector.distance > forwardMeters * 2);
-    if (lastSeen && forward && hasPose && Number.isFinite(lastSeen.yaw)) {
-      const angle = lastSeen.roll*radians;
-      const sx = (lastSeen.x-.5)*width, sy = (lastSeen.y-.5)*height;
-      const horizontalOffset = sx*Math.cos(angle) + sy*Math.sin(angle);
-      const verticalOffset = sy*Math.cos(angle) - sx*Math.sin(angle);
-      const visualBearing = lastSeen.yaw + Math.atan(horizontalOffset*2*tanX/width)/radians;
-      const visualElevation = (lastSeen.tilt ?? 90) - Math.atan(verticalOffset*2*tanY/height)/radians;
-      const visualPitch = visualElevation - (tilt ?? 90);
-      // Looking above a recently identified base can leave just the shaft visible.
-      if ((sight && now - sight.time < 180) ||
-          (!distant && visualPitch <= -40 && now - lastSeen.time < 900)) {
-        confirmed = true;
-        turn = wrap(visualBearing-yaw);
-        pitch = visualPitch;
-      }
-    }
-    if (confirmed && turn !== null && Math.abs(turn)<85 && pitch<85) {
-      const horizontalOffset = width/2 * Math.tan(turn*radians)/tanX;
-      const verticalOffset = -height/2 * Math.tan(Math.max(-40,pitch)*radians)/tanY;
-      const angle = roll*radians;
-      dx = Math.round(horizontalOffset*Math.cos(angle)-verticalOffset*Math.sin(angle));
-      dy = Math.round(horizontalOffset*Math.sin(angle)+verticalOffset*Math.cos(angle));
-      visible = Math.abs(dx)<=width/2+1 && Math.abs(dy)<=height/2+1;
-    }
-    if (visible) {
-      show(ui.card,pitch > -40);
-      hint = sight ? "已找回落点。双指开合可调整柱宽。" : "柱底刚移出画面，沿刚才的方向显示。";
-    } else if (!template) {
-      hint = "旧标记缺少周边参照。对准原落点，点「重新放置」。";
-    } else if (turn !== null && Math.abs(turn)>=33) {
-      hint = turn>0 ? "向右转，找回落点 →" : "← 向左转，找回落点";
-    } else if (pitch >=40) {
-      hint = "抬起手机，找回落点 ↑";
-    } else {
-      hint = distant ? "放置处约在这个方向，对准原实景后显示光柱。" : "请对准原来的地面纹理，找回后显示光柱。";
-    }
+  show(ui.anchor,!!beam);
+  if(beam){
+    ui.anchor.style.transform="translate3d("+beam.x.toFixed(2)+"px,"+beam.y.toFixed(2)+"px,0)";
+    ui.anchor.style.setProperty("--shaft-angle",beam.angle+"deg");
+    ui.anchor.style.setProperty("--shaft-length",beam.length+"px");
+    show(ui.card,beam.baseVisible);
   }
-  if (!hasPose) hint = directionDenied ? "请在 Safari 中允许动作与方向访问，再点「启用方向」。" : "等待手机方向，可轻轻转动手机。";
-  show(ui.anchor,visible);
-  show(ui.reticle, !marker || (!visible && !template) || !!placementMessage);
-  if (visible) {
-    const displayAngle = Math.round(roll*4)/4;
-    if (displayedRoll !== displayAngle) {
-      ui.anchor.style.setProperty("--world-up",displayAngle+"deg");
-      displayedRoll = displayAngle;
-    }
-    const transform = "translate3d(" + dx + "px," + dy + "px,0)";
-    if (lastTransform !== transform) ui.anchor.style.transform = lastTransform = transform;
-    write(ui.coords,"X " + Math.round(marker.x) + "　Y 0　Z " + Math.round(marker.z));
-  }
-  write(ui.headline, marker ? "出生点" : "放置光柱");
-  write(ui.footnote, (absolute && (!marker || Number.isFinite(marker.yaw) || marker.offset === 0))
-    ? "本地坐标 · X 向东，Z 向南，Y 为放置平面" : "相对坐标 · Y 为放置平面");
-  write(ui.hint, storageMessage || placementMessage || hint);
+  write(ui.hint,hint);
 }
 function orientation(event) {
-  const previousTilt = tilt, previousRoll = roll;
   let next, isAbsolute = false;
   const compassOK = Number.isFinite(event.webkitCompassHeading) && event.webkitCompassHeading >= 0 && !(event.webkitCompassAccuracy < 0);
   // Rotate the back camera's -Z ray into the earth frame (Z-X'-Y'' angles).
@@ -249,84 +241,28 @@ function orientation(event) {
     if (!event.absolute && absolute) return;
     next = (360 - event.alpha) % 360; isAbsolute = !!event.absolute;
   } else return;
-  const basisChanged = yaw !== null && absolute !== isAbsolute;
-  // Video delivery may lag the orientation sensor during a sudden turn.
-  // Allow a new camera frame to arrive before assigning pixels the new pose.
-  if ((yaw !== null && Math.abs(wrap(next-yaw)) > 18) ||
-      (previousTilt !== null && Math.abs(tilt-previousTilt) > 18) ||
-      Math.abs(wrap(roll-previousRoll)) > 18) resumeMatchingAt = performance.now() + 160;
-  if (basisChanged && Number.isFinite(sessionYaw)) sessionYaw = (next + wrap(sessionYaw - yaw) + 360) % 360;
   yaw = (next + 360) % 360;
   absolute = isAbsolute;
   queuePaint();
 }
-function setCoordinates() {
-  const local = validPoint(marker.origin) && validPoint(marker.point) ? horizontal(marker.origin, marker.point) : { east: 0, north: 0 };
-  const angle = (marker.yaw ?? sessionYaw ?? 0) * radians;
-  marker.x = local.east + marker.offset * Math.sin(angle);
-  marker.z = -local.north - marker.offset * Math.cos(angle);
+function intro(){
+  ui.headline.innerHTML=marker?"找回你的<br>出生点。":"给现实世界<br>打个标记。";
+  write(ui.hint,"先确认蓝点旁的站位，再点选光柱。启用街道底图会向 OpenStreetMap 请求所看区域，关闭后使用本地网格。");
+  write(ui.mode,"室外试玩");write(ui.action,"打开地图 ↗");show(ui.action,true);ui.action.disabled=false;
+  write(ui.footnote,"落点保存在这台设备");
+  drawTerrain(ui.terrain);
 }
-function place() {
-  if (yaw === null) return;
-  const landmark = captureLandmark(cameraSample(ui.camera,width,height));
-  if (!landmark) {
-    placementMessage = "这里的纹理不够好辨认。对准地砖交角或石块边缘，再点放置。";
-    paint();
-    return;
-  }
-  const point = freshPoint();
-  const origin = marker?.origin || point;
-  placementMessage = "";
-  resetMatcher();
-  sessionYaw = yaw;
-  target = absolute && point ? pointAhead(point,yaw,forwardMeters) : null;
-  marker = { point, origin, target, landmark, x: 0, z: 0, yaw: absolute ? yaw : null, offset: forwardMeters, tilt, roll };
-  template = prepareLandmark(landmark);
-  sight = lastSeen = { x: .5, y: .5, yaw, tilt, roll, time: performance.now() };
-  setCoordinates();
-  saveMarker();
-  updateVector();
-  paint();
-}
-function intro(message = "") {
-  ui.headline.innerHTML = marker ? "找回你的<br>出生点。" : "给现实世界<br>打个标记。";
-  write(ui.hint, message || "请到室外开阔处，对准落点放下一道冲天光柱。");
-  ui.action.innerHTML = '开启实景 <span aria-hidden="true">↗</span>';
-  ui.action.hidden = ui.action.disabled = false;
-  write(ui.mode, "室外试玩");
-  write(ui.footnote, "相机试玩 · 标记保存在这台设备");
-}
-function stop(message = "") {
-  generation++;
-  live = false;
-  clearInterval(timer);
-  clearInterval(landmarkTimer);
-  resetMatcher();
-  cancelAnimationFrame(frame);
-  frame = 0;
-  if (watch !== null) navigator.geolocation?.clearWatch(watch);
-  watch = null;
-  cancelProbe();
-  window.removeEventListener("deviceorientation", orientation);
-  window.removeEventListener("deviceorientationabsolute", orientation);
-  stream?.getTracks().forEach(track => track.stop());
-  ui.camera.srcObject = stream = fix = yaw = sessionYaw = vector = null;
-  absolute = false;
-  northOffset = lastCompass = lastOptical = null;
-  directionDenied = repairPending = repairTried = false;
-  lastReadout = -Infinity;
-  sight = lastSeen = null;
-  lastSample = -Infinity;
-  sampledTime = -1;
-  placementMessage = "";
-  tilt = null;
-  roll = 0;
-  fingers.clear(); pinch = null;
-  gpsMessage = storageMessage = "";
-  ui.field.classList.remove("live", "camera-on");
-  for (const name of ["instrument","view","sizing","replace","stop","resumeCamera","enableHeading"]) ui[name].hidden = true;
-  intro(message);
-  if (!document.hidden) drawTerrain(ui.terrain);
+function stopCamera(){
+  generation++;live=starting=false;cancelProbe();
+  cancelAnimationFrame(frame); frame=0;
+  window.removeEventListener("deviceorientation",orientation);
+  window.removeEventListener("deviceorientationabsolute",orientation);
+  stream?.getTracks().forEach(t=>t.stop());
+  ui.camera.srcObject=stream=null;
+  yaw=tilt=northOffset=lastCompass=lastOptical=null;roll=0;absolute=false;
+  repairPending=repairTried=directionDenied=false;fingers.clear();pinch=null;
+  ui.field.classList.remove("live","camera-on");
+  for(const id of ["instrument","view","sizing","replace","stop","resumeCamera","enableHeading"]) show(ui[id],false);
 }
 function cancelProbe() {
   if (frameProbe !== null) ui.camera.cancelVideoFrameCallback(frameProbe);
@@ -353,7 +289,6 @@ function watchVideoFrame() {
     lastVideoFrame = performance.now();
     repairTried = false;
     show(ui.resumeCamera, false);
-    trackScene();
     watchVideoFrame();
   });
 }
@@ -361,8 +296,6 @@ async function recoverCamera() {
   if (!live || repairPending || document.hidden) return;
   const session = generation;
   repairPending = repairTried = true;
-  resetMatcher();
-  sight = lastSeen = null;
   queuePaint();
   cancelProbe();
   stream?.getTracks().forEach(track => track.stop());
@@ -398,56 +331,32 @@ async function requestDirection() {
   try { allowed = await window.DeviceOrientationEvent.requestPermission() === "granted"; } catch { /* Offer retry. */ }
   if (session === generation) { directionDenied = !allowed; queuePaint(); }
 }
-function watchLocation(session) {
-  if (!navigator.geolocation) { gpsMessage = "无定位"; return; }
-  watch = navigator.geolocation.watchPosition(position => {
-    if (session !== generation) return;
-    const { latitude: lat, longitude: lon, accuracy } = position.coords;
-    const point = { lat, lon, accuracy, time: position.timestamp };
-    if (!validPoint(point)) return;
-    fix = point;
-    updateVector();
-    queuePaint();
-  }, error => {
-    if (session !== generation) return;
-    if (error.code === 1) fix = vector = null;
-    gpsMessage = error.code === 1 ? "位置未授权" : "定位中";
-    queuePaint();
-  }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 });
-}
-async function start() {
-  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-    intro("请在 iPhone Safari 中打开 HTTPS 试玩链接。"); return;
-  }
-  const session = ++generation;
-  ui.action.disabled = true;
-  write(ui.action, "等待权限…");
-  try {
-    window.addEventListener("deviceorientation", orientation);
-    window.addEventListener("deviceorientationabsolute", orientation);
+async function start(){
+  if(!marker || !mapOpen || starting) return;
+  if(!navigator.mediaDevices?.getUserMedia){mapMessage="此浏览器无法打开相机，可继续使用地图。";refreshMap();return;}
+  const session=++generation;
+  starting=true;
+  ui.mapNext.disabled=true;
+  write(ui.mapHint,"正在启用方向与相机…");
+  window.addEventListener("deviceorientation",orientation);
+  window.addEventListener("deviceorientationabsolute",orientation);
+  try{
     await requestDirection();
-    if (session !== generation) return;
+    if(session!==generation) return;
     await openCamera(session);
-    if (session !== generation) return;
-    live = true;
+    if(session!==generation) return;
+    hideMap();starting=false;live=true;
     ui.field.classList.add("live");
-    for (const name of ["instrument","view","sizing","stop"]) ui[name].hidden = false;
-    ui.action.disabled = false;
-    write(ui.action, "在这里放光柱");
-    write(ui.mode, "室外取景");
-    write(ui.footnote, "本地坐标 · X 向东，Z 向南，Y 为放置平面");
-    updateSize(size);
-    watchLocation(session);
-    timer = setInterval(() => { checkPreview(); queuePaint(); }, 1000);
-    landmarkTimer = setInterval(() => {
-      if (!ui.camera.requestVideoFrameCallback) trackScene();
-      else if (!ui.anchor.hidden && lastSeen && performance.now()-lastSeen.time >= 180) queuePaint();
-    }, 50);
-    checkPreview();
-    paint();
-  } catch (error) {
-    if (session === generation) stop(error.name === "NotAllowedError" ?
-      "请在 Safari 的网站设置中允许相机，然后重试。" : "相机未能启动，请在 iPhone Safari 中重试。");
+    for(const id of ["instrument","view","sizing","replace","stop"]) show(ui[id],true);
+    show(ui.reticle,false);show(ui.action,false);
+    write(ui.headline,"出生点");write(ui.mode,"地图实景");write(ui.replace,"打开地图");write(ui.stop,"结束取景");
+    const local=measure(marker.origin,marker.target);
+    write(ui.coords,"X "+Math.round(local.distance*Math.sin(local.bearing*radians))+"　Y 0　Z "+Math.round(-local.distance*Math.cos(local.bearing*radians)));
+    write(ui.footnote,"地图方位估计 · 按平地显示，建筑遮挡未知");
+    updateSize(size);paint();
+  } catch(error){
+    if(session!==generation)return;
+    stopCamera();mapMessage=error.name==="NotAllowedError"?"相机未授权，落点仍可在地图查看。":"相机启动失败，可在地图重试。";refreshMap();
   }
 }
 function gap() {
@@ -474,22 +383,15 @@ for (const type of ["pointerup","pointercancel","lostpointercapture"]) ui.view.a
 for (const [button, change] of [[ui.smaller,-.25],[ui.larger,.25]]) {
   button.addEventListener("click", () => { updateSize(size + change); storeSize(); });
 }
-new ResizeObserver(([entry]) => {
-  const {width:w,height:h} = entry.contentRect;
-  if (width!==w || height!==h) {
-    resetMatcher();
-    sight = lastSeen = null;
-    width = w; height = h;
-    queuePaint();
-  }
+new ResizeObserver(([entry])=>{
+  width=entry.contentRect.width;height=entry.contentRect.height;queuePaint();
 }).observe(ui.view);
-ui.action.addEventListener("click", () => live ? place() : start());
-ui.replace.addEventListener("click", place);
-ui.resumeCamera.addEventListener("click", recoverCamera);
-ui.enableHeading.addEventListener("click", requestDirection);
-ui.stop.addEventListener("click", () => stop());
-window.addEventListener("pagehide", () => stop());
-document.addEventListener("visibilitychange", () => { if (document.hidden && live) stop(); });
-window.addEventListener("resize", () => { if (!live && !document.hidden) drawTerrain(ui.terrain); });
+ui.action.addEventListener("click",()=>openMap());
+ui.replace.addEventListener("click",()=>openMap(true));
+ui.stop.addEventListener("click",clearSession);
+ui.resumeCamera.addEventListener("click",recoverCamera);
+ui.enableHeading.addEventListener("click",requestDirection);
+window.addEventListener("pagehide",clearSession);
+document.addEventListener("visibilitychange",()=>{if(document.hidden && (mapOpen || live))clearSession();});
+window.addEventListener("resize",()=>{if(!mapOpen && !live)drawTerrain(ui.terrain);});
 intro();
-drawTerrain(ui.terrain);

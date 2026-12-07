@@ -5,8 +5,10 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#101613">
   <title>Beacon 信标 · 室外试玩</title>
-  <link rel="stylesheet" href="./style.css?v=pinned1">
-  <script type="module" src="./app.js?v=align2"></script>
+  <link rel="stylesheet" href="./vendor/leaflet-1.9.4/leaflet.css">
+  <link rel="stylesheet" href="./style.css?v=map1">
+  <script defer src="./vendor/leaflet-1.9.4/leaflet.js"></script>
+  <script type="module" src="./app.js?v=map1"></script>
 </head>
 <body>
   <main id="field">
@@ -18,11 +20,23 @@
       <i id="reticle" aria-hidden="true"></i>
       <div id="anchor" hidden><i class="shaft" aria-hidden="true"></i><div id="card"><strong>出生点</strong><span id="coords">X —　Y 0　Z —</span></div></div>
     </div>
+    <section id="mapSheet" hidden aria-label="站位与光柱地图">
+      <div class="map-heading"><b id="mapHeading">确认我的站位</b><button id="closeMap" type="button">关闭</button></div>
+      <div id="map" aria-label="可拖动缩放的地图，点击选择位置"></div>
+      <div class="map-panel">
+        <div class="legend"><span>● 我的站位</span><span>◆ 光柱落点</span><output id="mapDistance"></output></div>
+        <p id="mapHint" role="status"></p>
+        <p id="tileMessage" role="status" hidden>街道底图加载不全。可按北向网格、蓝点和比例尺选点。</p>
+        <button id="mapNext" class="primary" type="button">确认站位</button>
+        <div class="map-tools"><button id="locateMe" type="button">使用手机定位</button><button id="here" type="button" hidden>标记脚下</button><button id="editStand" type="button" hidden>校准站位</button><button id="reviewTarget" type="button" hidden>定位光柱</button></div>
+      </div>
+    </section>
     <section id="panel">
       <p id="kicker">FIELD BEACON</p>
       <h1 id="headline">给现实世界<br>打个标记。</h1>
-      <p id="hint" role="status">请到室外开阔处，对准落点放下一道冲天光柱。</p>
-      <button id="action" type="button">开启实景 <span aria-hidden="true">↗</span></button>
+      <p id="hint" role="status">先在地图确认站位，再点选光柱。打开地图会向 OpenStreetMap 请求所看区域的街道底图。</p>
+      <label id="streetsOption"><input id="streetsEnabled" type="checkbox" checked> 显示街道底图</label>
+      <button id="action" type="button">打开地图 <span aria-hidden="true">↗</span></button>
       <div id="sizing" hidden><button id="smaller" aria-label="调细光柱">−</button><output id="size" aria-label="柱宽">100%</output><button id="larger" aria-label="调粗光柱">＋</button></div>
       <button id="replace" class="secondary" type="button" hidden>重新放置</button>
       <button id="resumeCamera" class="secondary" type="button" hidden>恢复取景</button>
