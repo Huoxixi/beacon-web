@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#101613">
   <title>Beacon 信标 · 实景试玩</title>
-  <link rel="stylesheet" href="./style.css">
-  <script type="module" src="./app.js"></script>
+  <link rel="stylesheet" href="./style.css?v=plane1">
+  <script type="module" src="./app.js?v=plane1"></script>
 </head>
 <body>
   <main id="field">
@@ -14,15 +14,18 @@
     <canvas id="terrain" aria-hidden="true"></canvas>
     <header><b class="wordmark"><i aria-hidden="true"></i> BEACON</b><span id="mode">实景试玩</span></header>
     <div id="instrument" hidden><span id="compass">朝向 —</span><span id="gps">定位中</span></div>
-    <div id="beam" hidden aria-hidden="true"><span>出生点</span></div>
+    <div id="view" hidden aria-label="实景坐标视窗，双指可缩放">
+      <div id="anchor"><div id="card"><strong>出生点</strong><span id="coords">X —　Y 0　Z —</span></div></div>
+    </div>
     <section id="panel">
       <p id="kicker">FIELD BEACON</p>
       <h1 id="headline">给现实世界<br>打个标记。</h1>
-      <p id="hint" role="status">在开阔处留下一根光柱，走远后竖起手机，转身寻找你的出生点。</p>
+      <p id="hint" role="status">把坐标牌放在眼前，双指开合调整大小。</p>
       <button id="action" type="button">开启实景 <span aria-hidden="true">↗</span></button>
-      <button id="replace" class="secondary" type="button" hidden>将光柱移到脚下</button>
+      <div id="sizing" hidden><button id="smaller" aria-label="缩小坐标牌">−</button><output id="size">100%</output><button id="larger" aria-label="放大坐标牌">＋</button></div>
+      <button id="replace" class="secondary" type="button" hidden>重新放在面前</button>
       <button id="stop" class="secondary" type="button" hidden>关闭相机</button>
-      <small id="footnote">开阔地实验 · 需要相机、位置与指南针权限</small>
+      <small id="footnote">相机试玩 · 标记保存在这台设备</small>
     </section>
   </main>
 </body>

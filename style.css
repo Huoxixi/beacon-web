@@ -27,7 +27,15 @@ small{display:block;color:#b4c0b3;font-size:11px;margin-top:12px}
 .live #panel{padding-top:0}.live h1{font-size:clamp(25px,5vw,36px)}
 .live #hint{margin:6px 0 9px;min-height:1.6em}.live #kicker{display:none}
 #instrument{position:absolute;top:max(78px,calc(env(safe-area-inset-top) + 54px));left:50%;transform:translateX(-50%);display:flex;justify-content:space-between;text-shadow:0 1px 4px #000}
-#beam{pointer-events:none;position:absolute;top:22%;height:36%;width:8px;transform:translateX(-50%);border-radius:50% 50% 12% 12%;background:linear-gradient(transparent,#dbff80 45%,white);box-shadow:0 8px 15px #c4ff6d99}
-#beam:after{content:"";position:absolute;bottom:-2px;left:50%;width:31px;height:7px;transform:translateX(-50%);border-radius:50%;background:#edffb8;box-shadow:0 0 14px #dfff7d}
-#beam span{position:absolute;bottom:-32px;left:50%;transform:translateX(-50%);white-space:nowrap;padding:3px 8px;border-radius:4px;color:white;background:#101912cc;font-size:12px}
+.live{height:100svh;min-height:410px}
+#view{position:relative;flex:1;min-height:95px;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+#instrument{z-index:1;pointer-events:none}
+#anchor{position:absolute;left:50%;top:50%;will-change:transform;pointer-events:none}
+#card{position:relative;transform:translate(-50%,-50%) scale(var(--scale,1));width:max-content;background:#132019ed;border:1px solid #dfff89;border-left:4px solid var(--acid);color:#fff;padding:8px 12px;font:500 13px/1.45 ui-monospace,monospace}
+#card strong{display:block;margin-bottom:2px;color:var(--acid);font:650 14px/1.4 system-ui}
+#coords{white-space:nowrap;font-variant-numeric:tabular-nums}
+#sizing{display:inline-flex;align-items:center;gap:6px;margin-right:10px}
+#sizing button{background:#1d2923;color:var(--paper);border:1px solid #7f8a80;border-radius:6px;width:44px;font-size:20px;padding:0}
+#size{font:14px ui-monospace,monospace;min-width:4ch;text-align:center}
+.live #action:not([hidden]){margin-bottom:6px}
 @media(min-width:720px){#panel{padding-top:200px}.live #panel{padding-top:0}}

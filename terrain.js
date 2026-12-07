@@ -3,10 +3,12 @@ export function drawTerrain(canvas) {
   const w = canvas.clientWidth, h = canvas.clientHeight;
   if (!w || !h) return;
   const ratio = Math.min(window.devicePixelRatio || 1, 2);
+  if (canvas.dataset.drawn && canvas.width === Math.round(w * ratio) && canvas.height === Math.round(h * ratio)) return;
   canvas.width = Math.round(w * ratio);
   canvas.height = Math.round(h * ratio);
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
+  canvas.dataset.drawn = "1";
   ctx.scale(ratio, ratio);
   const x0 = w * .66, y0 = h * .46;
   const glow = ctx.createRadialGradient(x0, y0, 0, x0, y0, w * .62);
@@ -34,21 +36,14 @@ export function drawTerrain(canvas) {
     ctx.strokeStyle = "rgba(186,212,146," + (.28 * (1 - depth) + .035) + ")";
     ctx.stroke();
   }
-  const shaft = ctx.createLinearGradient(0,h * .09,0,y0);
-  shaft.addColorStop(0,"#deff8300");
-  shaft.addColorStop(.56,"#deff8399");
-  shaft.addColorStop(1,"#f1ffc8");
-  ctx.fillStyle = shaft;
-  ctx.shadowColor = "#d8ff79";
-  ctx.shadowBlur = 14;
-  ctx.fillRect(x0 - 2,h * .09,4,y0 - h * .09);
-  for (const width of [22,12,4]) {
-    ctx.beginPath();
-    ctx.ellipse(x0,y0,width,width * .24,0,0,Math.PI * 2);
-    ctx.strokeStyle = "#dfff9fbb";
-    ctx.stroke();
-  }
-  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#18251d";
+  ctx.strokeStyle = "#c1df8b";
+  ctx.fillRect(x0 - 64,y0 - 58,128,32);
+  ctx.strokeRect(x0 - 64,y0 - 58,128,32);
+  ctx.fillStyle = "#e4edcf";
+  ctx.font = "12px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("X 0   Y 0   Z −2",x0,y0 - 38);
   const shade = ctx.createLinearGradient(0,h * .47,0,h);
   shade.addColorStop(0,"#10161300");
   shade.addColorStop(.8,"#101613f5");
