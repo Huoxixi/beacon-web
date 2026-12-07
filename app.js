@@ -72,7 +72,10 @@ function trackScene() {
   if (!live || !template || !stream || !width || !height || document.hidden) return;
   const time = performance.now();
   if (!ui.anchor.hidden && lastSeen && time - lastSeen.time >= 180) queuePaint();
-  const interval = sight ? (workerFailed || typeof Worker !== "function" ? 100 : 25) : 250;
+  const onWorker = !workerFailed && typeof Worker === "function";
+  let interval = 250;
+  if (sight) interval = onWorker ? 25 : 100;
+  else if (lastSeen && time-lastSeen.time < 450) interval = onWorker ? 65 : 150;
   if (pendingPose || time < resumeMatchingAt || time - lastSample < interval || ui.camera.currentTime === sampledTime) return;
   lastSample = time;
   sampledTime = ui.camera.currentTime;
