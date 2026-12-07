@@ -22,10 +22,12 @@ if (!marker || !Number.isFinite(marker.x) || !Number.isFinite(marker.z)) {
 }
 
 let live = false, generation = 0, stream = null, watch = null, timer = null;
-let frame = 0, fix = null, yaw = null, absolute = false, tilt = 0, sessionYaw = null;
+let frame = 0, fix = null, yaw = null, absolute = false, tilt = null, sessionYaw = null;
 let lastPose = 0, capturedAt = 0, gpsMessage = "", storageMessage = "";
 let width = 1, height = 1, vector = null;
 let lastTransform = "";
+let northOffset = null, lastReadout = -Infinity, directionDenied = false;
+let frameProbe = null, lastVideoFrame = 0, playbackTime = -1, repairPending = false, repairTried = false;
 const fingers = new Map();
 let pinch = null;
 
@@ -68,12 +70,20 @@ function paint() {
   if (!live) return;
   const point = freshPoint();
   const hasPose = yaw !== null;
-  write(ui.gps, point ? "定位 ±" + Math.ceil(point.accuracy) + " m" : gpsMessage || "等待定位");
-  write(ui.compass, hasPose ? (absolute ? "朝向 " : "相对朝向 ") + Math.round(yaw) % 360 + "°" : "等待朝向");
+  const now = performance.now();
+  if (now - lastReadout >= 250) {
+    write(ui.gps, point ? "定位 ±" + Math.ceil(point.accuracy) + " m" : gpsMessage || "等待定位");
+    write(ui.compass, hasPose ? (absolute ? "朝向 " : "相对朝向 ") + Math.round(yaw) % 360 + "°" : "等待朝向");
+    lastReadout = now;
+  }
   show(ui.action, !marker);
   show(ui.replace, !!marker);
+  if (ui.action.disabled === hasPose) ui.action.disabled = !hasPose;
+  if (ui.replace.disabled === hasPose) ui.replace.disabled = !hasPose;
+  show(ui.enableHeading, !hasPose);
   let turn = 0, pitch = 0, x = null, z = null;
-  let hint = "双指开合调大小，点一下固定在这个方向。";
+  let trackable = !marker;
+  let hint = "对准实景，点一下放置光柱。";
   if (marker) {
     x = marker.x; z = marker.z;
     const startYaw = absolute && Number.isFinite(marker.yaw) ? marker.yaw : sessionYaw;
@@ -88,18 +98,20 @@ function paint() {
       if (Math.hypot(east, north) > .01) bearing = Math.atan2(east, north) / radians;
     }
     if (hasPose && Number.isFinite(bearing)) {
+      trackable = true;
       turn = wrap(bearing - yaw);
-      pitch = marker.tilt - tilt;
+      if (Number.isFinite(marker.tilt) && Number.isFinite(tilt)) pitch = marker.tilt - tilt;
       hint = Math.abs(turn) >= 33 ? (turn > 0 ? "向右转 →" : "← 向左转") :
-        Math.abs(pitch) >= 40 ? (pitch > 0 ? "抬起手机 ↑" : "放低手机 ↓") : "双指开合调整坐标牌大小。";
+        Math.abs(pitch) >= 40 ? (pitch > 0 ? "抬起手机 ↑" : "放低手机 ↓") : "已对准出生点。双指可调整光柱大小。";
     } else {
-      hint = "坐标牌居中预览。开启方向权限可随转身找回。";
+      hint = "上次的相对朝向已失效，可以重新放在面前。";
     }
   } else if (absolute && hasPose) {
     x = forwardMeters * Math.sin(yaw * radians);
     z = -forwardMeters * Math.cos(yaw * radians);
   }
-  const visible = Math.abs(turn) < 33 && Math.abs(pitch) < 40;
+  if (!hasPose) hint = directionDenied ? "请在 Safari 中允许动作与方向访问，再点「启用方向」。" : "等待手机方向。可轻轻转动手机，或点「启用方向」。";
+  const visible = trackable && Math.abs(turn) < 33 && Math.abs(pitch) < 40;
   show(ui.anchor, visible);
   if (visible) {
     const dx = Math.round(width * .49 * Math.tan(turn * radians) / Math.tan(33 * radians));
@@ -110,15 +122,30 @@ function paint() {
     }
     write(ui.coords, "X " + (x === null ? "—" : Math.round(x)) + "　Y 0　Z " + (z === null ? "—" : Math.round(z)));
   }
-  write(ui.headline, marker ? "出生点" : "放置坐标牌");
+  write(ui.headline, marker ? "出生点" : "放置光柱");
   write(ui.footnote, (absolute && (!marker || Number.isFinite(marker.yaw) || marker.offset === 0))
     ? "本地坐标 · X 向东，Z 向南，Y 为放置平面" : "相对坐标 · Y 为放置平面");
   write(ui.hint, storageMessage || hint);
 }
 function orientation(event) {
   let next, isAbsolute = false;
-  if (Number.isFinite(event.webkitCompassHeading) && event.webkitCompassHeading >= 0 && !(event.webkitCompassAccuracy < 0)) {
+  const compassOK = Number.isFinite(event.webkitCompassHeading) && event.webkitCompassHeading >= 0 && !(event.webkitCompassAccuracy < 0);
+  // Rotate the back camera's -Z ray into the earth frame (Z-X'-Y'' angles).
+  // Its horizontal projection follows the lens even when the phone is tilted.
+  if ([event.alpha, event.beta, event.gamma].every(Number.isFinite)) {
+    const a = event.alpha * radians, b = event.beta * radians, g = event.gamma * radians;
+    const east = -Math.cos(a) * Math.sin(g) - Math.sin(a) * Math.sin(b) * Math.cos(g);
+    const north = -Math.sin(a) * Math.sin(g) + Math.cos(a) * Math.sin(b) * Math.cos(g);
+    tilt = 90 + Math.asin(Math.max(-1, Math.min(1, -Math.cos(b) * Math.cos(g)))) / radians;
+    if (Math.hypot(east, north) < .035) { queuePaint(); return; }
+    const opticalYaw = Math.atan2(east, north) / radians;
+    if (compassOK && northOffset === null) northOffset = wrap(event.webkitCompassHeading - opticalYaw);
+    if (!event.absolute && absolute && northOffset === null) return;
+    next = opticalYaw + (event.absolute ? 0 : northOffset ?? 0);
+    isAbsolute = event.absolute || northOffset !== null;
+  } else if (compassOK) {
     next = event.webkitCompassHeading; isAbsolute = true;
+    if (Number.isFinite(event.beta)) tilt = event.beta;
   } else if (Number.isFinite(event.alpha)) {
     if (!event.absolute && absolute) return;
     next = (360 - event.alpha) % 360; isAbsolute = !!event.absolute;
@@ -126,12 +153,15 @@ function orientation(event) {
   const basisChanged = yaw !== null && absolute !== isAbsolute;
   if (basisChanged && Number.isFinite(sessionYaw)) sessionYaw = (next + wrap(sessionYaw - yaw) + 360) % 360;
   const time = performance.now();
-  const blend = 1 - Math.exp(-Math.max(1, time - lastPose) / 45);
+  const blend = 1 - Math.exp(-Math.max(1, time - lastPose) / 18);
   yaw = yaw === null || basisChanged ? next : (yaw + blend * wrap(next - yaw) + 360) % 360;
   absolute = isAbsolute;
-  if (Number.isFinite(event.beta)) tilt = event.beta;
   lastPose = time;
-  if (marker && sessionYaw === null) {
+  if (capturedAt && marker && !Number.isFinite(marker.tilt) && Number.isFinite(tilt)) {
+    marker.tilt = tilt;
+    saveMarker();
+  }
+  if (capturedAt && marker && sessionYaw === null) {
     sessionYaw = yaw;
     if (capturedAt && marker.yaw === null) {
       marker.tilt = tilt;
@@ -151,6 +181,7 @@ function setCoordinates() {
   marker.z = -local.north - marker.offset * Math.cos(angle);
 }
 function place() {
+  if (yaw === null) return;
   const point = freshPoint();
   const origin = marker?.origin || point;
   capturedAt = Date.now();
@@ -163,7 +194,7 @@ function place() {
 }
 function intro(message = "") {
   ui.headline.innerHTML = marker ? "找回你的<br>出生点。" : "给现实世界<br>打个标记。";
-  write(ui.hint, message || "把坐标牌放在眼前，双指开合调整大小。");
+  write(ui.hint, message || "对准一个地方放下光柱，再转回来看它。");
   ui.action.innerHTML = '开启实景 <span aria-hidden="true">↗</span>';
   ui.action.hidden = ui.action.disabled = false;
   write(ui.mode, "实景试玩");
@@ -177,18 +208,85 @@ function stop(message = "") {
   frame = 0;
   if (watch !== null) navigator.geolocation?.clearWatch(watch);
   watch = null;
+  cancelProbe();
   window.removeEventListener("deviceorientation", orientation);
   window.removeEventListener("deviceorientationabsolute", orientation);
   stream?.getTracks().forEach(track => track.stop());
   ui.camera.srcObject = stream = fix = yaw = sessionYaw = vector = null;
   absolute = false;
-  capturedAt = tilt = 0;
+  northOffset = null;
+  directionDenied = repairPending = repairTried = false;
+  lastReadout = -Infinity;
+  capturedAt = 0;
+  tilt = null;
   fingers.clear(); pinch = null;
   gpsMessage = storageMessage = "";
-  ui.field.classList.remove("live");
-  for (const name of ["instrument","view","sizing","replace","stop"]) ui[name].hidden = true;
+  ui.field.classList.remove("live", "camera-on");
+  for (const name of ["instrument","view","sizing","replace","stop","resumeCamera","enableHeading"]) ui[name].hidden = true;
   intro(message);
   if (!document.hidden) drawTerrain(ui.terrain);
+}
+function cancelProbe() {
+  if (frameProbe !== null) ui.camera.cancelVideoFrameCallback(frameProbe);
+  frameProbe = null;
+}
+async function openCamera(session) {
+  const opened = await navigator.mediaDevices.getUserMedia({ audio: false, video: {
+    facingMode: { ideal: "environment" }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30, max: 30 }
+  } });
+  if (session !== generation) { opened.getTracks().forEach(track => track.stop()); return; }
+  ui.field.classList.add("camera-on");
+  ui.camera.muted = ui.camera.playsInline = true;
+  ui.camera.srcObject = stream = opened;
+  lastVideoFrame = performance.now();
+  playbackTime = -1;
+  await ui.camera.play();
+}
+async function recoverCamera() {
+  if (!live || repairPending || document.hidden) return;
+  const session = generation;
+  repairPending = repairTried = true;
+  cancelProbe();
+  stream?.getTracks().forEach(track => track.stop());
+  ui.camera.srcObject = stream = null;
+  try {
+    await openCamera(session);
+  } catch {
+    if (session === generation) show(ui.resumeCamera, true);
+  } finally {
+    if (session === generation) repairPending = false;
+  }
+}
+function checkPreview() {
+  if (!live || repairPending || document.hidden) return;
+  const video = ui.camera;
+  const now = performance.now();
+  // Sample one presented frame per check. Rendering the camera itself stays native.
+  if (video.requestVideoFrameCallback) {
+    if (frameProbe === null) frameProbe = video.requestVideoFrameCallback(() => {
+      frameProbe = null;
+      lastVideoFrame = performance.now();
+      repairTried = false;
+      show(ui.resumeCamera, false);
+    });
+  } else if (video.currentTime > playbackTime) {
+    playbackTime = video.currentTime;
+    lastVideoFrame = now;
+    repairTried = false;
+    show(ui.resumeCamera, false);
+  }
+  if (video.paused && stream) video.play().catch(() => show(ui.resumeCamera, true));
+  if (now - lastVideoFrame > 4000) {
+    show(ui.resumeCamera, true);
+    if (!repairTried) void recoverCamera();
+  }
+}
+async function requestDirection() {
+  if (typeof window.DeviceOrientationEvent?.requestPermission !== "function") return;
+  const session = generation;
+  let allowed = false;
+  try { allowed = await window.DeviceOrientationEvent.requestPermission() === "granted"; } catch { /* Offer retry. */ }
+  if (session === generation) { directionDenied = !allowed; queuePaint(); }
 }
 function watchLocation(session) {
   if (!navigator.geolocation) { gpsMessage = "无定位"; return; }
@@ -223,27 +321,21 @@ async function start() {
   try {
     window.addEventListener("deviceorientation", orientation);
     window.addEventListener("deviceorientationabsolute", orientation);
-    if (typeof window.DeviceOrientationEvent?.requestPermission === "function") {
-      try { await window.DeviceOrientationEvent.requestPermission(); } catch { /* Camera-only preview works. */ }
-    }
+    await requestDirection();
     if (session !== generation) return;
-    const opened = await navigator.mediaDevices.getUserMedia({ audio: false, video: {
-      facingMode: { ideal: "environment" }, width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 24, max: 30 }
-    } });
-    if (session !== generation) { opened.getTracks().forEach(track => track.stop()); return; }
-    ui.camera.srcObject = stream = opened;
-    await ui.camera.play();
+    await openCamera(session);
     if (session !== generation) return;
     live = true;
     ui.field.classList.add("live");
     for (const name of ["instrument","view","sizing","stop"]) ui[name].hidden = false;
     ui.action.disabled = false;
-    write(ui.action, "放在面前");
-    write(ui.mode, "实景坐标");
+    write(ui.action, "在这里放光柱");
+    write(ui.mode, "实时取景");
     write(ui.footnote, "本地坐标 · X 向东，Z 向南，Y 为放置平面");
     updateSize(size);
     watchLocation(session);
-    timer = setInterval(queuePaint, 1000);
+    timer = setInterval(() => { checkPreview(); queuePaint(); }, 1000);
+    checkPreview();
     paint();
   } catch (error) {
     if (session === generation) stop(error.name === "NotAllowedError" ?
@@ -278,9 +370,9 @@ new ResizeObserver(([entry]) => {
   width = entry.contentRect.width; height = entry.contentRect.height; queuePaint();
 }).observe(ui.view);
 ui.action.addEventListener("click", () => live ? place() : start());
-ui.replace.addEventListener("click", () => {
-  if (window.confirm("将已保存的坐标牌重新放在面前？")) place();
-});
+ui.replace.addEventListener("click", place);
+ui.resumeCamera.addEventListener("click", recoverCamera);
+ui.enableHeading.addEventListener("click", requestDirection);
 ui.stop.addEventListener("click", () => stop());
 window.addEventListener("pagehide", () => stop());
 document.addEventListener("visibilitychange", () => { if (document.hidden && live) stop(); });
