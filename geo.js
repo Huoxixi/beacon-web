@@ -16,3 +16,10 @@ export function validPoint(p) {
     Number.isFinite(p.lon) && Math.abs(p.lon) <= 180 &&
     Number.isFinite(p.accuracy) && p.accuracy >= 0;
 }
+
+export function pointAhead(point, heading, meters) {
+  const arc = meters / 6371000, lat = point.lat * rad, angle = heading * rad;
+  const nextLat = Math.asin(Math.sin(lat) * Math.cos(arc) + Math.cos(lat) * Math.sin(arc) * Math.cos(angle));
+  const deltaLon = Math.atan2(Math.sin(angle) * Math.sin(arc) * Math.cos(lat), Math.cos(arc) - Math.sin(lat) * Math.sin(nextLat));
+  return {lat: nextLat / rad, lon: wrap(point.lon + deltaLon / rad), accuracy: point.accuracy};
+}

@@ -1,4 +1,5 @@
-import { measure, validPoint, wrap } from "./geo.js";
+import { measure, validPoint, wrap, pointAhead } from "./geo.js?v=pinned1";
+import { cameraSample, captureLandmark, locateLandmark, prepareLandmark } from "./landmark.js?v=pinned1";
 import { drawTerrain } from "./terrain.js?v=sky1";
 
 const ui = Object.fromEntries([...document.querySelectorAll("[id]")].map(node => [node.id, node]));
@@ -20,13 +21,25 @@ if (!marker || !Number.isFinite(marker.x) || !Number.isFinite(marker.z)) {
   const old = read("beacon-web/field-point/v1");
   marker = validPoint(old) ? { point: old, origin: old, x: 0, z: 0, yaw: null, offset: 0, tilt: 0 } : null;
 }
+function fixedTarget(record) {
+  if (validPoint(record?.target)) return record.target;
+  if (!validPoint(record?.point)) return null;
+  if (record.offset === 0) return record.point;
+  return Number.isFinite(record.yaw) ? pointAhead(record.point, record.yaw, record.offset) : null;
+}
+let target = fixedTarget(marker);
+let template = prepareLandmark(marker?.landmark), sight = null, lastSeen = null;
+let lastSample = -Infinity, sampledTime = -1, landmarkTimer = null;
+let matcher = null, pendingPose = null, workerFailed = false;
+let placementMessage = "";
 
 let live = false, generation = 0, stream = null, watch = null, timer = null;
 let frame = 0, fix = null, yaw = null, absolute = false, tilt = null, sessionYaw = null;
-let lastPose = 0, capturedAt = 0, gpsMessage = "", storageMessage = "";
+let gpsMessage = "", storageMessage = "";
 let width = 1, height = 1, vector = null;
+let roll = 0, displayedRoll = null;
 let lastTransform = "";
-let northOffset = null, lastReadout = -Infinity, directionDenied = false;
+let northOffset = null, lastCompass = null, lastOptical = null, lastReadout = -Infinity, directionDenied = false;
 let frameProbe = null, lastVideoFrame = 0, playbackTime = -1, repairPending = false, repairTried = false;
 const fingers = new Map();
 let pinch = null;
@@ -51,7 +64,45 @@ function horizontal(from, to) {
   return { east: distance * Math.sin(bearing * radians), north: distance * Math.cos(bearing * radians), distance };
 }
 function updateVector() {
-  vector = validPoint(marker?.point) && fix ? horizontal(fix, marker.point) : null;
+  vector = target && fix ? measure(fix, target) : null;
+}
+function trackScene() {
+  if (!live || pendingPose || !template || !stream || !width || !height || document.hidden) return;
+  const time = performance.now();
+  if (time - lastSample < (sight ? 95 : 250) || ui.camera.currentTime === sampledTime) return;
+  lastSample = time;
+  sampledTime = ui.camera.currentTime;
+  const frame = cameraSample(ui.camera,width,height);
+  if (!frame) return;
+  const pose = {yaw,tilt,roll,time};
+  const rotation = wrap(roll - (marker.roll ?? 0)) * radians;
+  if (!workerFailed && typeof Worker === "function") {
+    if (!matcher) {
+      try {
+        matcher = new Worker(new URL("./landmark-worker.js?v=pinned1",import.meta.url), {type:"module"});
+        matcher.onmessage = ({data}) => {
+          if (pendingPose) applyMatch(data,pendingPose);
+          pendingPose = null;
+        };
+        matcher.onerror = () => { resetMatcher(); workerFailed = true; };
+      } catch { workerFailed = true; }
+    }
+    if (matcher) {
+      pendingPose = pose;
+      matcher.postMessage({frame,template,rotation},[frame.pixels.buffer]);
+      return;
+    }
+  }
+  applyMatch(locateLandmark(frame,template,rotation),pose);
+}
+function resetMatcher() {
+  matcher?.terminate();
+  matcher = pendingPose = null;
+}
+function applyMatch(hit,pose) {
+  sight = hit ? { ...hit, ...pose } : null;
+  if (sight) lastSeen = sight;
+  queuePaint();
 }
 function queuePaint() {
   if (live && !frame) frame = requestAnimationFrame(() => { frame = 0; paint(); });
@@ -81,53 +132,76 @@ function paint() {
   if (ui.action.disabled === hasPose) ui.action.disabled = !hasPose;
   if (ui.replace.disabled === hasPose) ui.replace.disabled = !hasPose;
   show(ui.enableHeading, !hasPose);
-  let turn = 0, pitch = 0, x = null, z = null;
-  let trackable = !marker;
-  let hint = "在室外开阔处对准落点，点一下放置光柱。";
+  let hint = "把准星对准固定的地面纹理或墙角，点一下放置。";
+  let visible = false, dx = 0, dy = 0;
+  const tanX = Math.tan(33 * radians), tanY = Math.tan(40 * radians);
   if (marker) {
-    x = marker.x; z = marker.z;
-    const startYaw = absolute && Number.isFinite(marker.yaw) ? marker.yaw : sessionYaw;
-    let bearing = startYaw;
-    // The plate starts in front of the camera. GPS displacement gradually gains
-    // influence as it becomes larger than the fixes' uncertainty.
-    if (absolute && point && vector && (Number.isFinite(marker.yaw) || marker.offset === 0)) {
-      const noise = Math.max(1, point.accuracy, marker.point.accuracy);
-      const weight = vector.distance ** 2 / (vector.distance ** 2 + noise ** 2);
-      const east = vector.east * weight + marker.offset * Math.sin((marker.yaw || 0) * radians);
-      const north = vector.north * weight + marker.offset * Math.cos((marker.yaw || 0) * radians);
-      if (Math.hypot(east, north) > .01) bearing = Math.atan2(east, north) / radians;
+    const geographical = !!(point && vector && absolute);
+    const distant = geographical && vector.distance > 2 * (target.accuracy + point.accuracy);
+    const rememberedYaw = absolute && Number.isFinite(marker.yaw) ? marker.yaw : sessionYaw;
+    const baseBearing = geographical ? vector.bearing : rememberedYaw;
+    let turn = hasPose && Number.isFinite(baseBearing) ? wrap(baseBearing - yaw) : null;
+    let pitch = Number.isFinite(marker.tilt) && Number.isFinite(tilt) ? marker.tilt - tilt : 0;
+    let confirmed = false;
+    // In the near field, use the original scene rather than treating a noisy GPS
+    // fix as the user's exact camera position.
+    const forward = !hasPose || !Number.isFinite(rememberedYaw) || distant ||
+      Math.abs(wrap(rememberedYaw-yaw)) < 95 || (geographical && vector.distance > forwardMeters * 2);
+    if (lastSeen && forward && hasPose && Number.isFinite(lastSeen.yaw)) {
+      const angle = lastSeen.roll*radians;
+      const sx = (lastSeen.x-.5)*width, sy = (lastSeen.y-.5)*height;
+      const horizontalOffset = sx*Math.cos(angle) + sy*Math.sin(angle);
+      const verticalOffset = sy*Math.cos(angle) - sx*Math.sin(angle);
+      const visualBearing = lastSeen.yaw + Math.atan(horizontalOffset*2*tanX/width)/radians;
+      const visualElevation = (lastSeen.tilt ?? 90) - Math.atan(verticalOffset*2*tanY/height)/radians;
+      const visualPitch = visualElevation - (tilt ?? 90);
+      // Looking above a recently identified base can leave just the shaft visible.
+      if ((sight && now - sight.time < 500) || (!distant && visualPitch <= -40)) {
+        confirmed = true;
+        turn = wrap(visualBearing-yaw);
+        pitch = visualPitch;
+      }
     }
-    if (hasPose && Number.isFinite(bearing)) {
-      trackable = true;
-      turn = wrap(bearing - yaw);
-      if (Number.isFinite(marker.tilt) && Number.isFinite(tilt)) pitch = marker.tilt - tilt;
-      hint = Math.abs(turn) >= 33 ? (turn > 0 ? "向右转 →" : "← 向左转") :
-        pitch >= 40 ? "抬起手机 ↑" : "已对准光柱。双指开合可调整柱宽。";
+    if (!confirmed && distant && Number.isFinite(marker.tilt) && Number.isFinite(tilt)) {
+      const rise = marker.offset * Math.tan(Math.max(-80,Math.min(80,marker.tilt-90))*radians);
+      pitch = 90 + Math.atan2(rise,vector.distance)/radians - tilt;
+    }
+    if ((confirmed || distant) && turn !== null && Math.abs(turn)<85 && pitch<85) {
+      const horizontalOffset = width/2 * Math.tan(turn*radians)/tanX;
+      const verticalOffset = -height/2 * Math.tan(Math.max(-40,pitch)*radians)/tanY;
+      const angle = roll*radians;
+      dx = Math.round(horizontalOffset*Math.cos(angle)-verticalOffset*Math.sin(angle));
+      dy = Math.round(horizontalOffset*Math.sin(angle)+verticalOffset*Math.cos(angle));
+      visible = Math.abs(dx)<=width/2+1 && Math.abs(dy)<=height/2+1;
+    }
+    if (visible) {
+      show(ui.card,pitch > -40);
+      hint = confirmed ? "已找回落点。双指开合可调整柱宽。" : "按已存位置显示，柱底为定位估计。";
+    } else if (turn !== null && Math.abs(turn)>=33) {
+      hint = turn>0 ? "向右转，找回落点 →" : "← 向左转，找回落点";
+    } else if (pitch >=40) {
+      hint = "抬起手机，找回落点 ↑";
     } else {
-      hint = "上次的相对朝向已失效，可以重新放在面前。";
+      hint = template ? "请对准原来的地面纹理，找回后显示光柱。" : "旧标记缺少近景参照。对准落点，点「重新放置」。";
     }
-  } else if (absolute && hasPose) {
-    x = forwardMeters * Math.sin(yaw * radians);
-    z = -forwardMeters * Math.cos(yaw * radians);
   }
-  if (!hasPose) hint = directionDenied ? "请在 Safari 中允许动作与方向访问，再点「启用方向」。" : "等待手机方向。可轻轻转动手机，或点「启用方向」。";
-  const visible = trackable && Math.abs(turn) < 33 && pitch < 40;
-  show(ui.anchor, visible);
+  if (!hasPose) hint = directionDenied ? "请在 Safari 中允许动作与方向访问，再点「启用方向」。" : "等待手机方向，可轻轻转动手机。";
+  show(ui.anchor,visible);
+  show(ui.reticle, !marker || (!visible && !template) || !!placementMessage);
   if (visible) {
-    const dx = Math.round(width * .49 * Math.tan(turn * radians) / Math.tan(33 * radians));
-    // Looking above the base keeps the shaft in view; only the label leaves the frame.
-    const dy = Math.min(height / 2, -height / 2 * Math.tan(Math.max(-40, pitch) * radians) / Math.tan(40 * radians));
-    show(ui.card, pitch > -40);
-    const transform = "translate3d(" + dx + "px," + dy + "px,0)";
-    if (lastTransform !== transform) {
-      ui.anchor.style.transform = lastTransform = transform;
+    const displayAngle = Math.round(roll*4)/4;
+    if (displayedRoll !== displayAngle) {
+      ui.anchor.style.setProperty("--world-up",displayAngle+"deg");
+      displayedRoll = displayAngle;
     }
-    write(ui.coords, "X " + (x === null ? "—" : Math.round(x)) + "　Y 0　Z " + (z === null ? "—" : Math.round(z)));
+    const transform = "translate3d(" + dx + "px," + dy + "px,0)";
+    if (lastTransform !== transform) ui.anchor.style.transform = lastTransform = transform;
+    write(ui.coords,"X " + Math.round(marker.x) + "　Y 0　Z " + Math.round(marker.z));
   }
   write(ui.headline, marker ? "出生点" : "放置光柱");
   write(ui.footnote, (absolute && (!marker || Number.isFinite(marker.yaw) || marker.offset === 0))
     ? "本地坐标 · X 向东，Z 向南，Y 为放置平面" : "相对坐标 · Y 为放置平面");
-  write(ui.hint, storageMessage || hint);
+  write(ui.hint, storageMessage || placementMessage || hint);
 }
 function orientation(event) {
   let next, isAbsolute = false;
@@ -140,8 +214,19 @@ function orientation(event) {
     const north = -Math.sin(a) * Math.sin(g) + Math.cos(a) * Math.sin(b) * Math.cos(g);
     tilt = 90 + Math.asin(Math.max(-1, Math.min(1, -Math.cos(b) * Math.cos(g)))) / radians;
     if (Math.hypot(east, north) < .035) { queuePaint(); return; }
+    const screenAngle = screen.orientation?.angle ?? window.orientation ?? 0;
+    roll = wrap(Math.atan2(-Math.cos(b)*Math.sin(g),Math.sin(b))/radians-screenAngle);
     const opticalYaw = Math.atan2(east, north) / radians;
-    if (compassOK && northOffset === null) northOffset = wrap(event.webkitCompassHeading - opticalYaw);
+    if (compassOK && !event.absolute) {
+      if (northOffset === null) northOffset = wrap(event.webkitCompassHeading - opticalYaw);
+      else if (lastCompass !== null && Math.abs(wrap(event.webkitCompassHeading-lastCompass)) > .15) {
+        const error = wrap(event.webkitCompassHeading-opticalYaw-northOffset);
+        // Some devices keep alpha unchanged while the compass continues to turn.
+        northOffset += Math.abs(wrap(opticalYaw-lastOptical)) < .05 ? error : error * .08;
+      }
+      lastCompass = event.webkitCompassHeading;
+      lastOptical = opticalYaw;
+    }
     if (!event.absolute && absolute && northOffset === null) return;
     next = opticalYaw + (event.absolute ? 0 : northOffset ?? 0);
     isAbsolute = event.absolute || northOffset !== null;
@@ -154,26 +239,8 @@ function orientation(event) {
   } else return;
   const basisChanged = yaw !== null && absolute !== isAbsolute;
   if (basisChanged && Number.isFinite(sessionYaw)) sessionYaw = (next + wrap(sessionYaw - yaw) + 360) % 360;
-  const time = performance.now();
-  const blend = 1 - Math.exp(-Math.max(1, time - lastPose) / 18);
-  yaw = yaw === null || basisChanged ? next : (yaw + blend * wrap(next - yaw) + 360) % 360;
+  yaw = (next + 360) % 360;
   absolute = isAbsolute;
-  lastPose = time;
-  if (capturedAt && marker && !Number.isFinite(marker.tilt) && Number.isFinite(tilt)) {
-    marker.tilt = tilt;
-    saveMarker();
-  }
-  if (capturedAt && marker && sessionYaw === null) {
-    sessionYaw = yaw;
-    if (capturedAt && marker.yaw === null) {
-      marker.tilt = tilt;
-    }
-  }
-  if (capturedAt && marker && marker.yaw === null && absolute) {
-    marker.yaw = sessionYaw;
-    setCoordinates();
-    saveMarker();
-  }
   queuePaint();
 }
 function setCoordinates() {
@@ -184,11 +251,21 @@ function setCoordinates() {
 }
 function place() {
   if (yaw === null) return;
+  const landmark = captureLandmark(cameraSample(ui.camera,width,height));
+  if (!landmark) {
+    placementMessage = "这里的纹理不够好辨认。对准地砖交角或石块边缘，再点放置。";
+    paint();
+    return;
+  }
   const point = freshPoint();
   const origin = marker?.origin || point;
-  capturedAt = Date.now();
+  placementMessage = "";
+  resetMatcher();
   sessionYaw = yaw;
-  marker = { point, origin, x: 0, z: 0, yaw: absolute ? yaw : null, offset: forwardMeters, tilt };
+  target = absolute && point ? pointAhead(point,yaw,forwardMeters) : null;
+  marker = { point, origin, target, landmark, x: 0, z: 0, yaw: absolute ? yaw : null, offset: forwardMeters, tilt, roll };
+  template = prepareLandmark(landmark);
+  sight = lastSeen = { x: .5, y: .5, yaw, tilt, roll, time: performance.now() };
   setCoordinates();
   saveMarker();
   updateVector();
@@ -206,6 +283,8 @@ function stop(message = "") {
   generation++;
   live = false;
   clearInterval(timer);
+  clearInterval(landmarkTimer);
+  resetMatcher();
   cancelAnimationFrame(frame);
   frame = 0;
   if (watch !== null) navigator.geolocation?.clearWatch(watch);
@@ -216,11 +295,15 @@ function stop(message = "") {
   stream?.getTracks().forEach(track => track.stop());
   ui.camera.srcObject = stream = fix = yaw = sessionYaw = vector = null;
   absolute = false;
-  northOffset = null;
+  northOffset = lastCompass = lastOptical = null;
   directionDenied = repairPending = repairTried = false;
   lastReadout = -Infinity;
-  capturedAt = 0;
+  sight = lastSeen = null;
+  lastSample = -Infinity;
+  sampledTime = -1;
+  placementMessage = "";
   tilt = null;
+  roll = 0;
   fingers.clear(); pinch = null;
   gpsMessage = storageMessage = "";
   ui.field.classList.remove("live", "camera-on");
@@ -298,12 +381,6 @@ function watchLocation(session) {
     const point = { lat, lon, accuracy, time: position.timestamp };
     if (!validPoint(point)) return;
     fix = point;
-    if (marker && !marker.point && capturedAt && Math.abs(point.time - capturedAt) <= 10000) {
-      marker.point = point;
-      marker.origin ??= point;
-      setCoordinates();
-      saveMarker();
-    }
     updateVector();
     queuePaint();
   }, error => {
@@ -337,6 +414,7 @@ async function start() {
     updateSize(size);
     watchLocation(session);
     timer = setInterval(() => { checkPreview(); queuePaint(); }, 1000);
+    landmarkTimer = setInterval(trackScene, 100);
     checkPreview();
     paint();
   } catch (error) {

@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#101613">
   <title>Beacon 信标 · 室外试玩</title>
-  <link rel="stylesheet" href="./style.css?v=sky1">
-  <script type="module" src="./app.js?v=sky1"></script>
+  <link rel="stylesheet" href="./style.css?v=pinned1">
+  <script type="module" src="./app.js?v=pinned1"></script>
 </head>
 <body>
   <main id="field">
@@ -15,6 +15,7 @@
     <header><b class="wordmark"><i aria-hidden="true"></i> BEACON</b><span id="mode">室外试玩</span></header>
     <div id="instrument" hidden><span id="compass">朝向 —</span><span id="gps">定位中</span></div>
     <div id="view" hidden aria-label="室外取景，双指开合可调整柱宽">
+      <i id="reticle" aria-hidden="true"></i>
       <div id="anchor" hidden><i class="shaft" aria-hidden="true"></i><div id="card"><strong>出生点</strong><span id="coords">X —　Y 0　Z —</span></div></div>
     </div>
     <section id="panel">
@@ -23,7 +24,7 @@
       <p id="hint" role="status">请到室外开阔处，对准落点放下一道冲天光柱。</p>
       <button id="action" type="button">开启实景 <span aria-hidden="true">↗</span></button>
       <div id="sizing" hidden><button id="smaller" aria-label="调细光柱">−</button><output id="size" aria-label="柱宽">100%</output><button id="larger" aria-label="调粗光柱">＋</button></div>
-      <button id="replace" class="secondary" type="button" hidden>重新放在面前</button>
+      <button id="replace" class="secondary" type="button" hidden>重新放置</button>
       <button id="resumeCamera" class="secondary" type="button" hidden>恢复取景</button>
       <button id="enableHeading" class="secondary" type="button" hidden>启用方向</button>
       <button id="stop" class="secondary" type="button" hidden>关闭相机</button>
