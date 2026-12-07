@@ -1,5 +1,5 @@
 import { measure, validPoint, wrap } from "./geo.js";
-import { drawTerrain } from "./terrain.js?v=plane1";
+import { drawTerrain } from "./terrain.js?v=sky1";
 
 const ui = Object.fromEntries([...document.querySelectorAll("[id]")].map(node => [node.id, node]));
 const markerKey = "beacon-web/plane/v2";
@@ -58,7 +58,7 @@ function queuePaint() {
 }
 function updateSize(value) {
   size = boundedSize(value);
-  ui.card.style.setProperty("--scale", size.toFixed(3));
+  ui.anchor.style.setProperty("--beam-width", (18 * size).toFixed(2) + "px");
   write(ui.size, Math.round(size * 100) + "%");
   ui.smaller.disabled = size <= .5;
   ui.larger.disabled = size >= 2;
@@ -83,7 +83,7 @@ function paint() {
   show(ui.enableHeading, !hasPose);
   let turn = 0, pitch = 0, x = null, z = null;
   let trackable = !marker;
-  let hint = "对准实景，点一下放置光柱。";
+  let hint = "在室外开阔处对准落点，点一下放置光柱。";
   if (marker) {
     x = marker.x; z = marker.z;
     const startYaw = absolute && Number.isFinite(marker.yaw) ? marker.yaw : sessionYaw;
@@ -102,7 +102,7 @@ function paint() {
       turn = wrap(bearing - yaw);
       if (Number.isFinite(marker.tilt) && Number.isFinite(tilt)) pitch = marker.tilt - tilt;
       hint = Math.abs(turn) >= 33 ? (turn > 0 ? "向右转 →" : "← 向左转") :
-        Math.abs(pitch) >= 40 ? (pitch > 0 ? "抬起手机 ↑" : "放低手机 ↓") : "已对准出生点。双指可调整光柱大小。";
+        pitch >= 40 ? "抬起手机 ↑" : "已对准光柱。双指开合可调整柱宽。";
     } else {
       hint = "上次的相对朝向已失效，可以重新放在面前。";
     }
@@ -111,11 +111,13 @@ function paint() {
     z = -forwardMeters * Math.cos(yaw * radians);
   }
   if (!hasPose) hint = directionDenied ? "请在 Safari 中允许动作与方向访问，再点「启用方向」。" : "等待手机方向。可轻轻转动手机，或点「启用方向」。";
-  const visible = trackable && Math.abs(turn) < 33 && Math.abs(pitch) < 40;
+  const visible = trackable && Math.abs(turn) < 33 && pitch < 40;
   show(ui.anchor, visible);
   if (visible) {
     const dx = Math.round(width * .49 * Math.tan(turn * radians) / Math.tan(33 * radians));
-    const dy = Math.round(-height * .46 * Math.tan(pitch * radians) / Math.tan(40 * radians));
+    // Looking above the base keeps the shaft in view; only the label leaves the frame.
+    const dy = Math.min(height / 2, -height / 2 * Math.tan(Math.max(-40, pitch) * radians) / Math.tan(40 * radians));
+    show(ui.card, pitch > -40);
     const transform = "translate3d(" + dx + "px," + dy + "px,0)";
     if (lastTransform !== transform) {
       ui.anchor.style.transform = lastTransform = transform;
@@ -194,10 +196,10 @@ function place() {
 }
 function intro(message = "") {
   ui.headline.innerHTML = marker ? "找回你的<br>出生点。" : "给现实世界<br>打个标记。";
-  write(ui.hint, message || "对准一个地方放下光柱，再转回来看它。");
+  write(ui.hint, message || "请到室外开阔处，对准落点放下一道冲天光柱。");
   ui.action.innerHTML = '开启实景 <span aria-hidden="true">↗</span>';
   ui.action.hidden = ui.action.disabled = false;
-  write(ui.mode, "实景试玩");
+  write(ui.mode, "室外试玩");
   write(ui.footnote, "相机试玩 · 标记保存在这台设备");
 }
 function stop(message = "") {
@@ -330,7 +332,7 @@ async function start() {
     for (const name of ["instrument","view","sizing","stop"]) ui[name].hidden = false;
     ui.action.disabled = false;
     write(ui.action, "在这里放光柱");
-    write(ui.mode, "实时取景");
+    write(ui.mode, "室外取景");
     write(ui.footnote, "本地坐标 · X 向东，Z 向南，Y 为放置平面");
     updateSize(size);
     watchLocation(session);

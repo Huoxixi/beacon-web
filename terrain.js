@@ -36,6 +36,12 @@ export function drawTerrain(canvas) {
     ctx.strokeStyle = "rgba(186,212,146," + (.28 * (1 - depth) + .035) + ")";
     ctx.stroke();
   }
+  const beam = ctx.createLinearGradient(x0 - 6,0,x0 + 6,0);
+  beam.addColorStop(0,"#d1ff7c00");
+  beam.addColorStop(.5,"#efffbc");
+  beam.addColorStop(1,"#d1ff7c00");
+  ctx.fillStyle = beam;
+  ctx.fillRect(x0 - 6,0,12,y0 - 58);
   ctx.fillStyle = "#18251d";
   ctx.strokeStyle = "#c1df8b";
   ctx.fillRect(x0 - 64,y0 - 58,128,32);
