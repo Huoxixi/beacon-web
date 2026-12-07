@@ -1,5 +1,5 @@
 import { measure, validPoint, wrap, pointAhead } from "./geo.js?v=pinned1";
-import { cameraSample, captureLandmark, locateLandmark, prepareLandmark } from "./landmark.js?v=pinned1";
+import { cameraSample, captureLandmark, locateLandmark, prepareLandmark } from "./landmark.js?v=scene2";
 import { drawTerrain } from "./terrain.js?v=sky1";
 
 const ui = Object.fromEntries([...document.querySelectorAll("[id]")].map(node => [node.id, node]));
@@ -30,6 +30,7 @@ function fixedTarget(record) {
 let target = fixedTarget(marker);
 let template = prepareLandmark(marker?.landmark), sight = null, lastSeen = null;
 let lastSample = -Infinity, sampledTime = -1, landmarkTimer = null;
+let resumeMatchingAt = 0;
 let matcher = null, pendingPose = null, workerFailed = false;
 let placementMessage = "";
 
@@ -67,9 +68,11 @@ function updateVector() {
   vector = target && fix ? measure(fix, target) : null;
 }
 function trackScene() {
-  if (!live || pendingPose || !template || !stream || !width || !height || document.hidden) return;
+  if (!live || !template || !stream || !width || !height || document.hidden) return;
   const time = performance.now();
-  if (time - lastSample < (sight ? 95 : 250) || ui.camera.currentTime === sampledTime) return;
+  if (!ui.anchor.hidden && lastSeen && time - lastSeen.time >= 180) queuePaint();
+  const interval = sight ? (workerFailed || typeof Worker !== "function" ? 100 : 42) : 250;
+  if (pendingPose || time < resumeMatchingAt || time - lastSample < interval || ui.camera.currentTime === sampledTime) return;
   lastSample = time;
   sampledTime = ui.camera.currentTime;
   const frame = cameraSample(ui.camera,width,height);
@@ -79,7 +82,7 @@ function trackScene() {
   if (!workerFailed && typeof Worker === "function") {
     if (!matcher) {
       try {
-        matcher = new Worker(new URL("./landmark-worker.js?v=pinned1",import.meta.url), {type:"module"});
+        matcher = new Worker(new URL("./landmark-worker.js?v=scene2",import.meta.url), {type:"module"});
         matcher.onmessage = ({data}) => {
           if (pendingPose) applyMatch(data,pendingPose);
           pendingPose = null;
@@ -156,17 +159,14 @@ function paint() {
       const visualElevation = (lastSeen.tilt ?? 90) - Math.atan(verticalOffset*2*tanY/height)/radians;
       const visualPitch = visualElevation - (tilt ?? 90);
       // Looking above a recently identified base can leave just the shaft visible.
-      if ((sight && now - sight.time < 500) || (!distant && visualPitch <= -40)) {
+      if ((sight && now - sight.time < 180) ||
+          (!distant && visualPitch <= -40 && now - lastSeen.time < 900)) {
         confirmed = true;
         turn = wrap(visualBearing-yaw);
         pitch = visualPitch;
       }
     }
-    if (!confirmed && distant && Number.isFinite(marker.tilt) && Number.isFinite(tilt)) {
-      const rise = marker.offset * Math.tan(Math.max(-80,Math.min(80,marker.tilt-90))*radians);
-      pitch = 90 + Math.atan2(rise,vector.distance)/radians - tilt;
-    }
-    if ((confirmed || distant) && turn !== null && Math.abs(turn)<85 && pitch<85) {
+    if (confirmed && turn !== null && Math.abs(turn)<85 && pitch<85) {
       const horizontalOffset = width/2 * Math.tan(turn*radians)/tanX;
       const verticalOffset = -height/2 * Math.tan(Math.max(-40,pitch)*radians)/tanY;
       const angle = roll*radians;
@@ -176,13 +176,15 @@ function paint() {
     }
     if (visible) {
       show(ui.card,pitch > -40);
-      hint = confirmed ? "已找回落点。双指开合可调整柱宽。" : "按已存位置显示，柱底为定位估计。";
+      hint = sight ? "已找回落点。双指开合可调整柱宽。" : "柱底刚移出画面，沿刚才的方向显示。";
+    } else if (!template) {
+      hint = "旧标记缺少周边参照。对准原落点，点「重新放置」。";
     } else if (turn !== null && Math.abs(turn)>=33) {
       hint = turn>0 ? "向右转，找回落点 →" : "← 向左转，找回落点";
     } else if (pitch >=40) {
       hint = "抬起手机，找回落点 ↑";
     } else {
-      hint = template ? "请对准原来的地面纹理，找回后显示光柱。" : "旧标记缺少近景参照。对准落点，点「重新放置」。";
+      hint = distant ? "放置处约在这个方向，对准原实景后显示光柱。" : "请对准原来的地面纹理，找回后显示光柱。";
     }
   }
   if (!hasPose) hint = directionDenied ? "请在 Safari 中允许动作与方向访问，再点「启用方向」。" : "等待手机方向，可轻轻转动手机。";
@@ -204,6 +206,7 @@ function paint() {
   write(ui.hint, storageMessage || placementMessage || hint);
 }
 function orientation(event) {
+  const previousTilt = tilt, previousRoll = roll;
   let next, isAbsolute = false;
   const compassOK = Number.isFinite(event.webkitCompassHeading) && event.webkitCompassHeading >= 0 && !(event.webkitCompassAccuracy < 0);
   // Rotate the back camera's -Z ray into the earth frame (Z-X'-Y'' angles).
@@ -238,6 +241,11 @@ function orientation(event) {
     next = (360 - event.alpha) % 360; isAbsolute = !!event.absolute;
   } else return;
   const basisChanged = yaw !== null && absolute !== isAbsolute;
+  // Video delivery may lag the orientation sensor during a sudden turn.
+  // Allow a new camera frame to arrive before assigning pixels the new pose.
+  if ((yaw !== null && Math.abs(wrap(next-yaw)) > 18) ||
+      (previousTilt !== null && Math.abs(tilt-previousTilt) > 18) ||
+      Math.abs(wrap(roll-previousRoll)) > 18) resumeMatchingAt = performance.now() + 160;
   if (basisChanged && Number.isFinite(sessionYaw)) sessionYaw = (next + wrap(sessionYaw - yaw) + 360) % 360;
   yaw = (next + 360) % 360;
   absolute = isAbsolute;
@@ -331,6 +339,9 @@ async function recoverCamera() {
   if (!live || repairPending || document.hidden) return;
   const session = generation;
   repairPending = repairTried = true;
+  resetMatcher();
+  sight = lastSeen = null;
+  queuePaint();
   cancelProbe();
   stream?.getTracks().forEach(track => track.stop());
   ui.camera.srcObject = stream = null;
@@ -414,7 +425,7 @@ async function start() {
     updateSize(size);
     watchLocation(session);
     timer = setInterval(() => { checkPreview(); queuePaint(); }, 1000);
-    landmarkTimer = setInterval(trackScene, 100);
+    landmarkTimer = setInterval(trackScene, 50);
     checkPreview();
     paint();
   } catch (error) {
@@ -447,7 +458,13 @@ for (const [button, change] of [[ui.smaller,-.25],[ui.larger,.25]]) {
   button.addEventListener("click", () => { updateSize(size + change); storeSize(); });
 }
 new ResizeObserver(([entry]) => {
-  width = entry.contentRect.width; height = entry.contentRect.height; queuePaint();
+  const {width:w,height:h} = entry.contentRect;
+  if (width!==w || height!==h) {
+    resetMatcher();
+    sight = lastSeen = null;
+    width = w; height = h;
+    queuePaint();
+  }
 }).observe(ui.view);
 ui.action.addEventListener("click", () => live ? place() : start());
 ui.replace.addEventListener("click", place);

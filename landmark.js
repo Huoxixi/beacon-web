@@ -30,7 +30,7 @@ export function cameraSample(video, width, height) {
   return { pixels, w, h };
 }
 
-export function prepareLandmark(values) {
+function normalizePatch(values) {
   if (!Array.isArray(values) || values.length !== sampleCount || !values.every(Number.isFinite)) return null;
   const mean = values.reduce((a,b) => a+b, 0) / sampleCount;
   const centered = Float32Array.from(values, value => value - mean);
@@ -38,22 +38,7 @@ export function prepareLandmark(values) {
   return norm > 8 * Math.sqrt(sampleCount) ? centered.map(v => v / norm) : null;
 }
 
-export function captureLandmark(frame) {
-  if (!frame || Math.min(frame.w,frame.h) < side * 2) return null;
-  const {pixels,w,h} = frame;
-  const values = [];
-  const center = Math.round(h / 2) * w + Math.round(w / 2);
-  for (let y = -radius; y <= radius; y++) {
-    for (let x = -radius; x <= radius; x++) values.push(pixels[center + y*w + x]);
-  }
-  const template = prepareLandmark(values);
-  if (!template) return null;
-  // Reject a repeating pattern even at initial placement.
-  const hit = locateLandmark(frame, template);
-  return hit && Math.hypot((hit.x-.5)*w,(hit.y-.5)*h) < 2 ? values : null;
-}
-
-export function locateLandmark(frame, template, rotation = 0) {
+function matchPatch(frame, template, rotation = 0, window = null) {
   if (!frame || !template) return null;
   const { pixels, w, h } = frame;
   let best = null, runner = null;
@@ -68,22 +53,26 @@ export function locateLandmark(frame, template, rotation = 0) {
     return dot / Math.sqrt(Math.max(1, sum2 - sum*sum/sampleCount));
   }
   // Coarse search keeps just the strongest separated candidates for full-resolution refinement.
-  for (const scale of [1, .8, 1.25]) {
+  for (const scale of (window ? [window.scale] : [1, .8, 1.25])) {
     const offsets = new Int32Array(sampleCount);
     let k = 0;
     for (let y = -radius; y <= radius; y++) {
       for (let x = -radius; x <= radius; x++) offsets[k++] = Math.round((y*cos+x*sin)*scale)*w + Math.round((x*cos-y*sin)*scale);
     }
     const border = Math.ceil(radius*scale*(Math.abs(sin)+Math.abs(cos))) + 1;
-    const peaks = [{x: Math.round(w/2), y: Math.round(h/2), s: score(Math.round(w/2),Math.round(h/2),offsets)}];
-    for (let y = border; y < h-border; y += 2) {
-      for (let x = border; x < w-border; x += 2) {
+    const peaks = window ? [] : [{x: Math.round(w/2), y: Math.round(h/2), s: score(Math.round(w/2),Math.round(h/2),offsets), scale}];
+    const y0 = window ? Math.max(border,Math.round(window.y)-4) : border;
+    const x0 = window ? Math.max(border,Math.round(window.x)-4) : border;
+    const y1 = window ? Math.min(h-border,Math.round(window.y)+5) : h-border;
+    const x1 = window ? Math.min(w-border,Math.round(window.x)+5) : w-border;
+    for (let y = y0; y < y1; y += 2) {
+      for (let x = x0; x < x1; x += 2) {
         const s = score(x,y,offsets);
         if (s < .32 || (peaks.length === 5 && s <= peaks[4].s)) continue;
         const near = peaks.findIndex(p => Math.abs(p.x-x)<5 && Math.abs(p.y-y)<5);
         if (near >= 0 && s <= peaks[near].s) continue;
         if (near >= 0) peaks.splice(near,1);
-        peaks.push({x,y,s});
+        peaks.push({x,y,s,scale});
         peaks.sort((a,b) => b.s-a.s);
         if (peaks.length > 5) peaks.pop();
       }
@@ -93,7 +82,7 @@ export function locateLandmark(frame, template, rotation = 0) {
       for (let y = peak.y-1; y <= peak.y+1; y++) {
         for (let x = peak.x-1; x <= peak.x+1; x++) {
           const s = score(x,y,offsets);
-          if (s > hit.s) hit = {x,y,s};
+          if (s > hit.s) hit = {x,y,s,scale};
         }
       }
       if (best && Math.hypot(best.x-hit.x,best.y-hit.y) < 5) {
@@ -103,6 +92,114 @@ export function locateLandmark(frame, template, rotation = 0) {
       } else if (!runner || hit.s > runner.s) runner = hit;
     }
   }
-  if (!best || best.s < .82 || best.s - (runner?.s ?? 0) < .055) return null;
-  return { x: best.x/w, y: best.y/h };
+  if (!best || best.s < .73 || best.s - (runner?.s ?? 0) < .035) return null;
+  return best;
+}
+
+export function prepareLandmark(record) {
+  if (record?.version !== 2 || !Array.isArray(record.parts) || record.parts.length < 3 || record.parts.length > 5) return null;
+  if (!Array.isArray(record.context) || record.context.length!==81 || !record.context.every(Number.isFinite)) return null;
+  if (!record.parts.every(part => part && typeof part === "object")) return null;
+  const parts = record.parts.map(({x,y,values}) => ({x,y,patch:normalizePatch(values)}));
+  return parts.every(p => Number.isFinite(p.x) && Number.isFinite(p.y) && p.patch) ? {parts,context:record.context} : null;
+}
+
+function localMean(frame,x,y) {
+  const at=Math.round(y)*frame.w+Math.round(x), p=frame.pixels,w=frame.w;
+  return (p[at]*4+p[at-1]+p[at+1]+p[at-w]+p[at+w])/8;
+}
+
+function samplePatch(frame, x, y) {
+  const {pixels,w} = frame;
+  const values = [];
+  let xx=0, yy=0, xy=0;
+  for (let j=-radius; j<=radius; j++) {
+    for (let i=-radius; i<=radius; i++) {
+      const at=(y+j)*w+x+i;
+      values.push(pixels[at]);
+      const dx=pixels[at+1]-pixels[at-1], dy=pixels[at+w]-pixels[at-w];
+      xx+=dx*dx; yy+=dy*dy; xy+=dx*dy;
+    }
+  }
+  return {values, corner:(xx*yy-xy*xy)/Math.max(1,xx+yy)};
+}
+
+export function captureLandmark(frame) {
+  if (!frame || Math.min(frame.w,frame.h)<52) return null;
+  const cx=Math.round(frame.w/2),cy=Math.round(frame.h/2);
+  const parts=[];
+  const center=samplePatch(frame,cx,cy);
+  if (normalizePatch(center.values)) parts.push({x:0,y:0,values:center.values});
+  for (const sx of [-1,1]) for (const sy of [-1,1]) {
+    let best=null;
+    for (const dx of [7,12,17]) for (const dy of [7,12,17]) {
+      const x=sx*dx,y=sy*dy;
+      const candidate=samplePatch(frame,cx+x,cy+y);
+      if ((!best || candidate.corner>best.corner) && candidate.corner>1500 && normalizePatch(candidate.values))
+        best={...candidate,x,y};
+    }
+    if (best) parts.push({x:best.x,y:best.y,values:best.values});
+  }
+  const context=[];
+  for (let y=-20;y<=20;y+=5) for (let x=-20;x<=20;x+=5) context.push(Math.round(localMean(frame,cx+x,cy+y)));
+  const record={version:2,parts,context};
+  const hit=locateLandmark(frame,prepareLandmark(record));
+  return hit && Math.hypot(hit.x*frame.w-cx,hit.y*frame.h-cy)<2 ? record : null;
+}
+
+function estimateCenter(matches) {
+  // A triangle around the saved crosshair determines its new image position
+  // under a local affine warp. A single matching corner cannot determine it.
+  let best=null;
+  for (let i=0;i<matches.length;i++) for (let j=0;j<i;j++) for (let k=0;k<j;k++) {
+    const a=matches[i], b=matches[j], c=matches[k];
+    const bx=b.x-a.x,by=b.y-a.y,cx=c.x-a.x,cy=c.y-a.y;
+    const det=bx*cy-by*cx;
+    if (Math.abs(det)<90) continue;
+    const u=(-a.x*cy+a.y*cx)/det,v=(-bx*a.y+by*a.x)/det;
+    if (Math.min(u,v,1-u-v)<-.2) continue;
+    const x=a.hit.x+u*(b.hit.x-a.hit.x)+v*(c.hit.x-a.hit.x);
+    const y=a.hit.y+u*(b.hit.y-a.hit.y)+v*(c.hit.y-a.hit.y);
+    const score=Math.min(a.hit.s,b.hit.s,c.hit.s);
+    if (!best || score>best.score) {
+      const ex=b.hit.x-a.hit.x,ey=b.hit.y-a.hit.y,fx=c.hit.x-a.hit.x,fy=c.hit.y-a.hit.y;
+      best={x,y,score,xx:(ex*cy-fx*by)/det,xy:(fx*bx-ex*cx)/det,
+        yx:(ey*cy-fy*by)/det,yy:(fy*bx-ey*cx)/det};
+    }
+  }
+  return best;
+}
+
+function agreesWithScene(frame, warp, reference) {
+  let a=0,b=0,aa=0,bb=0,ab=0,n=0,k=0;
+  for (let y=-20;y<=20;y+=5) for (let x=-20;x<=20;x+=5) {
+    const sx=warp.x+warp.xx*x+warp.xy*y,sy=warp.y+warp.yx*x+warp.yy*y;
+    const ref=reference[k++];
+    if (sx<2 || sy<2 || sx>=frame.w-2 || sy>=frame.h-2) continue;
+    const now=localMean(frame,sx,sy);
+    a+=ref; b+=now; aa+=ref*ref; bb+=now*now; ab+=ref*now; n++;
+  }
+  const denom=Math.sqrt(Math.max(0,(n*aa-a*a)*(n*bb-b*b)));
+  return n>=45 && denom>0 && (n*ab-a*b)/denom>=.73;
+}
+
+export function locateLandmark(frame, landmark, rotation=0) {
+  if (!frame || !landmark) return null;
+  const {parts,context}=landmark;
+  const cos=Math.cos(rotation),sin=Math.sin(rotation);
+  for (const seed of parts) {
+    const hit=matchPatch(frame,seed.patch,rotation);
+    if (!hit) continue;
+    const matches=[{...seed,hit}];
+    for (const other of parts) {
+      if (other===seed) continue;
+      const dx=other.x-seed.x,dy=other.y-seed.y;
+      const area={x:hit.x+(cos*dx-sin*dy)*hit.scale,y:hit.y+(sin*dx+cos*dy)*hit.scale,scale:hit.scale};
+      const near=matchPatch(frame,other.patch,rotation,area);
+      if (near) matches.push({...other,hit:near});
+    }
+    const center=estimateCenter(matches);
+    if (center && agreesWithScene(frame,center,context)) return {x:center.x/frame.w,y:center.y/frame.h};
+  }
+  return null;
 }
