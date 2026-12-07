@@ -1,5 +1,12 @@
-import { locateLandmark } from "./landmark.js?v=scene2";
+import { createTracker } from "./landmark.js?v=align1";
+
+let track;
 
 self.onmessage = ({data}) => {
-  self.postMessage(locateLandmark(data.frame, data.template, data.rotation));
+  if (data.template) {
+    track = createTracker(data.template);
+    return;
+  }
+  const {frame, rotation, time} = data;
+  self.postMessage(track(frame,rotation,time));
 };

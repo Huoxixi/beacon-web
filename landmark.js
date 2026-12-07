@@ -170,7 +170,7 @@ function estimateCenter(matches) {
   return best;
 }
 
-function agreesWithScene(frame, warp, reference) {
+function sceneScore(frame, warp, reference) {
   let a=0,b=0,aa=0,bb=0,ab=0,n=0,k=0;
   for (let y=-20;y<=20;y+=5) for (let x=-20;x<=20;x+=5) {
     const sx=warp.x+warp.xx*x+warp.xy*y,sy=warp.y+warp.yx*x+warp.yy*y;
@@ -180,13 +180,91 @@ function agreesWithScene(frame, warp, reference) {
     a+=ref; b+=now; aa+=ref*ref; bb+=now*now; ab+=ref*now; n++;
   }
   const denom=Math.sqrt(Math.max(0,(n*aa-a*a)*(n*bb-b*b)));
-  return n>=45 && denom>0 && (n*ab-a*b)/denom>=.73;
+  return n>=45 && denom>0 ? (n*ab-a*b)/denom : -1;
 }
 
-export function locateLandmark(frame, landmark, rotation=0) {
+function interpolated(frame, x, y) {
+  const left = Math.floor(x), top = Math.floor(y);
+  const at = top * frame.w + left, rx = x-left, ry = y-top;
+  const p = frame.pixels, below = at + frame.w;
+  return (1-ry)*((1-rx)*p[at]+rx*p[at+1]) + ry*((1-rx)*p[below]+rx*p[below+1]);
+}
+
+// The fit uses the wider neighbourhood; acceptance also tests the original
+// high-frequency patches after applying the fitted warp to their sample grid.
+function supportedWarp(frame, landmark, warp) {
+  const det = warp.xx*warp.yy - warp.xy*warp.yx;
+  if (det < .22 || det > 3.6 || sceneScore(frame,warp,landmark.context) < .83) return false;
+  const matches = [];
+  for (const part of landmark.parts) {
+    const cx = warp.x + warp.xx*part.x + warp.xy*part.y;
+    const cy = warp.y + warp.yx*part.x + warp.yy*part.y;
+    const marginX = radius*(Math.abs(warp.xx)+Math.abs(warp.xy));
+    const marginY = radius*(Math.abs(warp.yx)+Math.abs(warp.yy));
+    if (cx-marginX<0 || cy-marginY<0 || cx+marginX>=frame.w-1 || cy+marginY>=frame.h-1) continue;
+    let k=0, dot=0, sum=0, squares=0;
+    for (let y=-radius; y<=radius; y++) for (let x=-radius; x<=radius; x++) {
+      const v = interpolated(frame,cx+warp.xx*x+warp.xy*y,cy+warp.yx*x+warp.yy*y);
+      dot += v*part.patch[k++];
+      sum += v;
+      squares += v*v;
+    }
+    const score = dot/Math.sqrt(Math.max(1,squares-sum*sum/sampleCount));
+    if (score >= .74) matches.push({...part,hit:{x:cx,y:cy,s:score}});
+  }
+  return !!estimateCenter(matches);
+}
+
+function refineWarp(frame, reference, initial) {
+  const warp = {...initial};
+  let best = sceneScore(frame,warp,reference);
+  for (const step of [2,1,.5]) {
+    for (let iteration=0; iteration<3; iteration++) {
+      const previous = best;
+      for (const key of ["x","y","xx","xy","yx","yy"]) {
+        const original = warp[key];
+        const delta = key.length===1 ? step : step/15;
+        let value = original;
+        for (const sign of [-1,1]) {
+          warp[key] = original + sign*delta;
+          const score = sceneScore(frame,warp,reference);
+          if (score > best) { best = score; value = warp[key]; }
+        }
+        warp[key] = value;
+      }
+      if (best === previous) break;
+    }
+  }
+  return warp;
+}
+
+function seedWarp(seed, hit, rotation, scale) {
+  const xx=Math.cos(rotation)*scale, yx=Math.sin(rotation)*scale;
+  return {x:hit.x-xx*seed.x+yx*seed.y, y:hit.y-yx*seed.x-xx*seed.y,
+    xx,xy:-yx,yx,yy:xx};
+}
+
+function position(frame, warp) {
+  return {x:warp.x/frame.w, y:warp.y/frame.h, warp};
+}
+
+export function locateLandmark(frame, landmark, rotation=0, prior=null) {
   if (!frame || !landmark) return null;
   const {parts,context}=landmark;
   const cos=Math.cos(rotation),sin=Math.sin(rotation);
+  if (prior) {
+    let best = null, bestScore = .48;
+    for (let dy=-6; dy<=6; dy+=3) for (let dx=-6; dx<=6; dx+=3) {
+      const warp={...prior,x:prior.x+dx,y:prior.y+dy};
+      const score=sceneScore(frame,warp,context);
+      if (score>bestScore) { bestScore=score; best=warp; }
+    }
+    if (best) {
+      const fit=refineWarp(frame,context,best);
+      if (supportedWarp(frame,landmark,fit)) return position(frame,fit);
+    }
+  }
+  const candidates=[];
   for (const seed of parts) {
     const hit=matchPatch(frame,seed.patch,rotation);
     if (!hit) continue;
@@ -199,7 +277,36 @@ export function locateLandmark(frame, landmark, rotation=0) {
       if (near) matches.push({...other,hit:near});
     }
     const center=estimateCenter(matches);
-    if (center && agreesWithScene(frame,center,context)) return {x:center.x/frame.w,y:center.y/frame.h};
+    if (center && sceneScore(frame,center,context)>=.73) {
+      const fit=refineWarp(frame,context,center);
+      return position(frame,supportedWarp(frame,landmark,fit) ? fit : center);
+    }
+    let best=null, bestScore=.40;
+    for (const offset of [0,-.3,.3]) for (const factor of [1,.8,1.25]) {
+      const warp=seedWarp(seed,hit,rotation+offset,hit.scale*factor);
+      const score=sceneScore(frame,warp,context);
+      if (score>bestScore) { bestScore=score; best=warp; }
+    }
+    if (best) candidates.push({warp:best,score:bestScore});
+  }
+  for (const candidate of candidates.sort((a,b)=>b.score-a.score)) {
+    const fit=refineWarp(frame,context,candidate.warp);
+    if (supportedWarp(frame,landmark,fit)) return position(frame,fit);
   }
   return null;
+}
+
+// Short searches always compare with the saved reference. Periodic full
+// searches and gaps in observation break continuity with the previous pose.
+export function createTracker(landmark) {
+  let lastHit = null, previousTime = -Infinity, previousRotation = 0, lastGlobal = -Infinity;
+  return (frame,rotation,time) => {
+    const nearby = lastHit && time-previousTime < 180 && time-lastGlobal < 500 &&
+      Math.abs(rotation-previousRotation) < .15;
+    if (!nearby) lastGlobal = time;
+    lastHit = locateLandmark(frame,landmark,rotation,nearby ? lastHit.warp : null);
+    previousTime = time;
+    previousRotation = rotation;
+    return lastHit ? {x:lastHit.x,y:lastHit.y} : null;
+  };
 }

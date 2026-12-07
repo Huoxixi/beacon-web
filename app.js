@@ -1,5 +1,5 @@
 import { measure, validPoint, wrap, pointAhead } from "./geo.js?v=pinned1";
-import { cameraSample, captureLandmark, locateLandmark, prepareLandmark } from "./landmark.js?v=scene2";
+import { cameraSample, captureLandmark, createTracker, prepareLandmark } from "./landmark.js?v=align1";
 import { drawTerrain } from "./terrain.js?v=sky1";
 
 const ui = Object.fromEntries([...document.querySelectorAll("[id]")].map(node => [node.id, node]));
@@ -32,6 +32,7 @@ let template = prepareLandmark(marker?.landmark), sight = null, lastSeen = null;
 let lastSample = -Infinity, sampledTime = -1, landmarkTimer = null;
 let resumeMatchingAt = 0;
 let matcher = null, pendingPose = null, workerFailed = false;
+let mainThreadTracker = null;
 let placementMessage = "";
 
 let live = false, generation = 0, stream = null, watch = null, timer = null;
@@ -71,7 +72,7 @@ function trackScene() {
   if (!live || !template || !stream || !width || !height || document.hidden) return;
   const time = performance.now();
   if (!ui.anchor.hidden && lastSeen && time - lastSeen.time >= 180) queuePaint();
-  const interval = sight ? (workerFailed || typeof Worker !== "function" ? 100 : 42) : 250;
+  const interval = sight ? (workerFailed || typeof Worker !== "function" ? 100 : 25) : 250;
   if (pendingPose || time < resumeMatchingAt || time - lastSample < interval || ui.camera.currentTime === sampledTime) return;
   lastSample = time;
   sampledTime = ui.camera.currentTime;
@@ -82,25 +83,30 @@ function trackScene() {
   if (!workerFailed && typeof Worker === "function") {
     if (!matcher) {
       try {
-        matcher = new Worker(new URL("./landmark-worker.js?v=scene2",import.meta.url), {type:"module"});
+        matcher = new Worker(new URL("./landmark-worker.js?v=align1",import.meta.url), {type:"module"});
         matcher.onmessage = ({data}) => {
           if (pendingPose) applyMatch(data,pendingPose);
           pendingPose = null;
         };
         matcher.onerror = () => { resetMatcher(); workerFailed = true; };
+        matcher.postMessage({template});
       } catch { workerFailed = true; }
     }
     if (matcher) {
       pendingPose = pose;
-      matcher.postMessage({frame,template,rotation},[frame.pixels.buffer]);
+      matcher.postMessage({frame,rotation,time},[frame.pixels.buffer]);
       return;
     }
   }
-  applyMatch(locateLandmark(frame,template,rotation),pose);
+  mainThreadTracker ??= createTracker(template);
+  applyMatch(mainThreadTracker(frame,rotation,time),pose);
 }
 function resetMatcher() {
-  matcher?.terminate();
-  matcher = pendingPose = null;
+  if (matcher) {
+    matcher.onmessage = matcher.onerror = null;
+    matcher.terminate();
+  }
+  matcher = pendingPose = mainThreadTracker = null;
 }
 function applyMatch(hit,pose) {
   sight = hit ? { ...hit, ...pose } : null;
@@ -334,6 +340,19 @@ async function openCamera(session) {
   lastVideoFrame = performance.now();
   playbackTime = -1;
   await ui.camera.play();
+  if (generation === session && stream === opened && ui.camera.requestVideoFrameCallback) watchVideoFrame();
+}
+
+function watchVideoFrame() {
+  frameProbe = ui.camera.requestVideoFrameCallback(() => {
+    frameProbe = null;
+    if (!live || !stream || document.hidden) return;
+    lastVideoFrame = performance.now();
+    repairTried = false;
+    show(ui.resumeCamera, false);
+    trackScene();
+    watchVideoFrame();
+  });
 }
 async function recoverCamera() {
   if (!live || repairPending || document.hidden) return;
@@ -357,15 +376,7 @@ function checkPreview() {
   if (!live || repairPending || document.hidden) return;
   const video = ui.camera;
   const now = performance.now();
-  // Sample one presented frame per check. Rendering the camera itself stays native.
-  if (video.requestVideoFrameCallback) {
-    if (frameProbe === null) frameProbe = video.requestVideoFrameCallback(() => {
-      frameProbe = null;
-      lastVideoFrame = performance.now();
-      repairTried = false;
-      show(ui.resumeCamera, false);
-    });
-  } else if (video.currentTime > playbackTime) {
+  if (!video.requestVideoFrameCallback && video.currentTime > playbackTime) {
     playbackTime = video.currentTime;
     lastVideoFrame = now;
     repairTried = false;
@@ -425,7 +436,10 @@ async function start() {
     updateSize(size);
     watchLocation(session);
     timer = setInterval(() => { checkPreview(); queuePaint(); }, 1000);
-    landmarkTimer = setInterval(trackScene, 50);
+    landmarkTimer = setInterval(() => {
+      if (!ui.camera.requestVideoFrameCallback) trackScene();
+      else if (!ui.anchor.hidden && lastSeen && performance.now()-lastSeen.time >= 180) queuePaint();
+    }, 50);
     checkPreview();
     paint();
   } catch (error) {
